@@ -891,6 +891,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         depthProcessor.displacementBuffer = cloud.displacementBuffer ?? standIn
         depthProcessor.tintBuffer = cloud.tintBuffer ?? standIn
         depthProcessor.indirectArgsBuffer = cloud.frontLodDispatchArgsBuffer
+        depthProcessor.lodCapacity = capabilities.useIndirectDispatch ? 0 : cloud.lodCapacity
     }
 
     private func bindColor(_ cloud: PointRasteriserPointCloud, pixelBuffer: MTLBuffer) {
@@ -909,6 +910,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         let prev = currentCameraKey.flatMap { cloud.prevDisplacementBuffers[$0] } ?? cloud.displacementBuffer ?? standIn
         colorProcessor.prevDisplacementBuffer = prev
         colorProcessor.indirectArgsBuffer = cloud.frontLodDispatchArgsBuffer
+        colorProcessor.lodCapacity = capabilities.useIndirectDispatch ? 0 : cloud.lodCapacity
     }
 
     /// A shared zeroed buffer covering `points` (16 B/point — fits float3 and

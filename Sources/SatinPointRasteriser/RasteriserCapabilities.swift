@@ -18,6 +18,19 @@ public struct RasteriserCapabilities: Sendable {
     /// fast path. Defaults to ``supportsApple9`` but can be overridden (e.g.
     /// forced off after ``verify64BitAtomics(device:)`` fails empirically).
     public let use64BitAtomics: Bool
+    /// Whether the raster passes may drive their thread count from the GPU-written
+    /// dispatch-args buffer (`dispatchThreadgroups(indirectBuffer:)`).
+    ///
+    /// `AGXMetalG14X` (Apple8 and earlier — M1/M2 class) segfaults inside
+    /// `executeIndirectKernelWithThreadgroupOptimization` on that call once a
+    /// scene holds more than one cloud: the driver takes a "threadgroup
+    /// optimization" branch and dereferences a null pointer in its own compute
+    /// context. Metal API validation reports nothing — the arguments are legal.
+    /// Apple9+ drivers are unaffected, so they keep the indirect path; older ones
+    /// fall back to a direct dispatch bounded by the CPU-side LOD capacity (the
+    /// kernels already early-out on `gid >= lodStats[2]`, so the surplus threads
+    /// retire immediately).
+    public let useIndirectDispatch: Bool
     /// Human-readable summary of the highest matched Apple GPU family, for logs/UI.
     public let gpuFamilyDescription: String
 
@@ -27,6 +40,7 @@ public struct RasteriserCapabilities: Sendable {
         let supportsApple9 = device.supportsFamily(.apple9)
         self.supportsApple9 = supportsApple9
         self.use64BitAtomics = use64BitAtomics ?? supportsApple9
+        useIndirectDispatch = supportsApple9
         gpuFamilyDescription = Self.familyDescription(device: device)
     }
 

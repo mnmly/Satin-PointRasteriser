@@ -77,6 +77,9 @@ open class ColorPassProcessor: BasePointRasteriserProcessor {
 
     public var indirectArgsBuffer: MTLBuffer?
     public var indirectArgsBufferOffset: Int = 0
+    /// CPU-side upper bound on the LOD point count. > 0 dispatches that many
+    /// threads directly instead of reading ``indirectArgsBuffer``.
+    public var lodCapacity: Int = 0
 
     open override func applyAdditionalBindings(_ computeEncoder: MTLComputeCommandEncoder) {
         if let filesBuffer {
@@ -130,6 +133,14 @@ open class ColorPassProcessor: BasePointRasteriserProcessor {
 #endif
 
     open override func dispatchThreadgroups(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
+        if lodCapacity > 0 {
+            let groups = (lodCapacity + pointRasteriserThreadsPerGroup - 1) / pointRasteriserThreadsPerGroup
+            computeEncoder.dispatchThreadgroups(
+                MTLSize(width: groups, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: pointRasteriserThreadsPerGroup, height: 1, depth: 1)
+            )
+            return
+        }
         guard let indirectArgsBuffer else { return }
         computeEncoder.dispatchThreadgroups(
             indirectBuffer: indirectArgsBuffer,
