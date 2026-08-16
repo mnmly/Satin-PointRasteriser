@@ -81,12 +81,15 @@ private struct PointRasteriserContentView: View {
                     }
                     ToolbarItem(placement: .primaryAction) {
                         Button {
-                            isSettingsPresented = true
+                            isSettingsPresented.toggle()
                         } label: {
                             Label("Settings", systemImage: "slider.horizontal.3")
                         }
+                        .help("Show or hide the settings inspector")
                     }
                 }
+                // Inset before inspector: the status bar belongs to the metal
+                // view only, not the full content-plus-inspector split.
                 .safeAreaInset(edge: .bottom) {
                     if renderer.appState.errorMessage != nil || renderer.appState.isLoading || renderer.appState.isStreaming {
                         statusOverlay
@@ -94,9 +97,10 @@ private struct PointRasteriserContentView: View {
                             .padding(.bottom, 8)
                     }
                 }
-        }
-        .sheet(isPresented: $isSettingsPresented) {
-            PointRasteriserSettingsView(appState: renderer.appState, renderer: renderer)
+                .inspector(isPresented: $isSettingsPresented) {
+                    PointRasteriserSettingsView(appState: renderer.appState, renderer: renderer)
+                        .inspectorColumnWidth(min: 320, ideal: 380, max: 520)
+                }
         }
         .fileImporter(
             isPresented: $isPLYImporterPresented,
