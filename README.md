@@ -17,8 +17,9 @@ adding the reference's missing pieces:
 - **Batch shuffle** after Morton sort, mitigating inter-wave atomic contention.
 - **64-bit packed depth+index atomics** on Apple9+ hardware (M5-class GPUs, MSL 3.1), with a
   portable 32-bit two-pass fallback everywhere else, gated by a runtime capability probe.
-- **SIMD-group pre-aggregation** before the depth/color atomics, benchmarked against plain
-  atomics rather than assumed.
+- **SIMD-group pre-aggregation** before the depth/color atomics (opt-in via
+  `enableSimdAggregation`; off by default — measured as a wash on Apple9-class GPUs, where
+  the raster passes are bandwidth-bound rather than atomic-bound).
 
 ## Pipeline (high-quality average mode)
 
@@ -137,24 +138,32 @@ There's also a headless GPU benchmark:
 swift run -c release PointRasteriserBench
 ```
 
-## Benchmark (Slice 4, M5 Max)
+## Benchmark (M5 Max)
 
 10.08M points (216³ fixture, CLOD disabled), 1024×1024, 12 timed frames, mean GPU ms
-(`gpuEndTime - gpuStartTime`):
+(`gpuEndTime - gpuStartTime`). Each cell is `select → skip`: "select" frames run LODSelect
+every frame (moving camera); "skip" frames reuse the completed sweep (static camera):
 
 | Variant | Framed view | Overdraw view (View 5) |
 |---|---|---|
-| HQ average | 1.89 ms | 1.46 ms |
-| HQ average + SIMD aggregation | 1.69 ms | 1.34 ms |
-| HQ average + SIMD + rejection | 1.83 ms | 1.36 ms |
-| Nearest, 64-bit (Apple9) | 1.09 ms | 1.21 ms |
-| Nearest, portable fallback | 1.21 ms | 1.21 ms |
+| HQ average | 1.91 → 0.92 ms | 1.64 → 0.85 ms |
+| HQ average + SIMD aggregation | 1.74 → 0.90 ms | 1.60 → 0.85 ms |
+| HQ average + SIMD + rejection | 1.87 → 1.07 ms | 1.67 → 0.89 ms |
+| Nearest, 64-bit (Apple9) | 1.14 → 0.34 ms | 1.26 → 0.46 ms |
+| Nearest, portable fallback | 1.39 → 0.57 ms | 1.37 → 0.54 ms |
+
+Mean of two back-to-back runs; the runs agree within ~5% per cell (worst spread:
+Nearest 64-bit Overdraw skip, 0.40–0.51 ms). Numbers predating the bench's
+`autoreleasepool` fix were inflated up to ~20× by harness allocation pressure and are not
+comparable. SIMD aggregation measures as a wash here (within noise at every point size and
+render scale tested), which is why it now defaults to off.
 
 "Framed view" is a camera centered on the cloud at a normal distance; "Overdraw view"
 (Magnopus's "View 5") pulls the camera far back so the whole cloud collapses into a tiny,
 high-contention screen region — the worst case the SIMD-aggregation and 64-bit fast paths
-target. Reproduce with `swift run -c release PointRasteriserBench`; see
-`Sources/PointRasteriserBench/main.swift`.
+target. Reproduce with `swift run -c release PointRasteriserBench`; point size, render
+scale, cameras, variants, stat, and repeats are overridable via `PR_BENCH_*` environment
+variables documented at the top of `Sources/PointRasteriserBench/main.swift`.
 
 For a same-hardware, same-data comparison against `Satin-ComputeRasteriser`, see the
 throwaway `CompareBench` results in the Slice 7 report (not checked into this repo).
