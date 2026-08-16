@@ -47,6 +47,14 @@ guard let device = MTLCreateSystemDefaultDevice() else {
 //                              DVFS oscillation swamps small kernel deltas.
 //                              Only valid with MODES=skip (a jittered camera
 //                              would race the single-slot uniform buffer).
+//   PR_BENCH_PASS_TIMINGS=1    enable PointRasteriser.isPassTimingEnabled and
+//                              print a per-pass GPU-ms breakdown table under
+//                              each cell's variant table (median over the timed
+//                              frames, plus each pass's share of the summed
+//                              pass time). Adds MTLCounterSampleBuffer stage-
+//                              boundary attachments to every internal encoder;
+//                              the whole-frame cbTime column stays comparable
+//                              but is not bit-identical to an untimed run.
 //   PR_BENCH_OVERDRAW_DISTANCE camera Z for the "Overdraw" view, default 40.
 //                              Large values collapse the whole cloud onto a
 //                              handful of pixels — the degenerate case the SIMD
@@ -106,6 +114,7 @@ let traceFrames = envString("PR_BENCH_TRACE") == "1"
 let encodesPerCB = max(1, envInt("PR_BENCH_ENCODES_PER_CB", 1))
 let abInterleave = envString("PR_BENCH_AB") == "1"
 let overdrawDistance = envFloat("PR_BENCH_OVERDRAW_DISTANCE", 40) ?? 40
+let reportPassTimings = envString("PR_BENCH_PASS_TIMINGS") == "1"
 
 let caps = RasteriserCapabilities(device: device)
 print("Device: \(caps.gpuFamilyDescription), supportsApple9=\(caps.supportsApple9), use64BitAtomics=\(caps.use64BitAtomics)")
@@ -207,6 +216,7 @@ func makeRig(variant: Variant, camera cameraSetup: CameraSetup, cell: Cell) -> R
     config.holeFillIterations = 0
     variant.configure(&config)
     rasteriser.configuration = config
+    rasteriser.isPassTimingEnabled = reportPassTimings
 
     let cloud = PointRasteriserPointCloud(context: context, packed: packed)
     rasteriser.addPointCloud(cloud)
@@ -221,7 +231,25 @@ func makeRig(variant: Variant, camera cameraSetup: CameraSetup, cell: Cell) -> R
                viewport: simd_float4(0, 0, Float(renderWidth), Float(renderHeight)))
 }
 
+// --- Per-pass GPU timing collection ---------------------------------------
+// `PR_BENCH_PASS_TIMINGS=1` only. Frames are collected per
+// "variant | camera | mode" key for the cell currently being measured and
+// flushed as a table once the cell's variant table has printed.
+var passTimingFrames: [String: [[PassTimings]]] = [:]
+var passTimingOrder: [String] = []
+var currentPassTimingKey: String?
+
+@MainActor
+func recordPassTimings(_ rig: Rig) {
+    guard reportPassTimings, let key = currentPassTimingKey else { return }
+    let timings = rig.rasteriser.lastPassTimings
+    guard !timings.isEmpty else { return }
+    if passTimingFrames[key] == nil { passTimingOrder.append(key) }
+    passTimingFrames[key, default: []].append(timings)
+}
+
 /// Render one frame on `rig`; returns its GPU ms (already divided by `encodesPerCB`).
+@MainActor
 func step(_ rig: Rig, frame: Int, forceReselect: Bool) -> Double? {
     if forceReselect {
         rig.camera.position = rig.basePosition + SIMD3<Float>(Float(frame) * 1e-5, 0, 0)
@@ -231,7 +259,10 @@ func step(_ rig: Rig, frame: Int, forceReselect: Bool) -> Double? {
     rig.rasteriser.update(renderContext: rig.context, camera: rig.camera, viewport: rig.viewport, index: 0)
     for _ in 0 ..< encodesPerCB { rig.rasteriser.encode(cb) }
     cb.commit()
+    // Metal runs the completion handlers before this returns, so the pass
+    // timings for *this* command buffer are already published.
     cb.waitUntilCompleted()
+    if frame >= warmupFrames { recordPassTimings(rig) }
     return (cb.gpuEndTime - cb.gpuStartTime) * 1000.0 / Double(encodesPerCB)
 }
 
@@ -244,6 +275,7 @@ func trace(_ name: String, _ cam: CameraSetup, _ forceReselect: Bool, _ times: [
 // Each rig owns a ~1.4 GB point cloud + raster buffers. Without an explicit
 // pool the autoreleased Metal objects pile up across a multi-cell run until the
 // machine swaps, which inflates and destabilises every later timing.
+@MainActor
 func benchmark(variant: Variant, camera cameraSetup: CameraSetup, cell: Cell, forceReselect: Bool) -> [Double] {
     var times: [Double] = []
     autoreleasepool {
@@ -261,14 +293,17 @@ func benchmark(variant: Variant, camera cameraSetup: CameraSetup, cell: Cell, fo
 
 /// Drive every variant frame-by-frame on live rigs, rotating the order each
 /// frame, so all variants sample the same external GPU load.
+@MainActor
 func benchmarkInterleaved(_ vars: [Variant], camera cameraSetup: CameraSetup, cell: Cell, forceReselect: Bool) -> [String: [Double]] {
     var times: [String: [Double]] = [:]
+    let mode = forceReselect ? "select" : "skip"
     autoreleasepool {
         let rigs = vars.map { makeRig(variant: $0, camera: cameraSetup, cell: cell) }
         for frame in 0 ..< (warmupFrames + timedFrames) {
             for slot in 0 ..< rigs.count {
                 autoreleasepool {
                     let rig = rigs[(slot + frame) % rigs.count]
+                    currentPassTimingKey = "\(rig.name) | \(cameraSetup.name) | \(mode)"
                     guard let ms = step(rig, frame: frame, forceReselect: forceReselect) else { return }
                     if frame >= warmupFrames { times[rig.name, default: []].append(ms) }
                 }
@@ -301,7 +336,45 @@ func statMs(_ variant: Variant, _ cam: CameraSetup, _ cell: Cell, forceReselect:
         }
         return summarize(interleavedCache[key]?[variant.name] ?? [])
     }
+    currentPassTimingKey = "\(variant.name) | \(cam.name) | \(forceReselect ? "select" : "skip")"
+    defer { currentPassTimingKey = nil }
     return summarize(benchmark(variant: variant, camera: cam, cell: cell, forceReselect: forceReselect))
+}
+
+/// Print the per-pass GPU-ms breakdown collected for the cell just measured,
+/// then clear it. Passes are keyed by label plus their occurrence index within
+/// a frame, so hole-fill iterations (same label, several encoders) stay
+/// distinct rows.
+@MainActor
+func flushPassTimings() {
+    guard reportPassTimings, !passTimingOrder.isEmpty else { return }
+    for key in passTimingOrder {
+        guard let frames = passTimingFrames[key], !frames.isEmpty else { continue }
+        var order: [String] = []
+        var samples: [String: [Double]] = [:]
+        for frame in frames {
+            var seen: [String: Int] = [:]
+            for pass in frame {
+                let n = seen[pass.label, default: 0]
+                seen[pass.label] = n + 1
+                let row = n == 0 ? pass.label : "\(pass.label)#\(n + 1)"
+                if samples[row] == nil { order.append(row) }
+                samples[row, default: []].append(pass.gpuMilliseconds)
+            }
+        }
+        let medians = order.map { (name: $0, ms: percentile(samples[$0] ?? [], 0.5)) }
+        let total = medians.reduce(0) { $0 + $1.ms }
+        print("### pass timings — \(key)  (median of \(frames.count) frames, Σ \(String(format: "%.3f", total)) ms)\n")
+        print("| Pass | ms | % |")
+        print("|---|---|---|")
+        for entry in medians {
+            let pct = total > 0 ? entry.ms / total * 100 : 0
+            print(String(format: "| %@ | %.3f | %.1f%% |", entry.name, entry.ms, pct))
+        }
+        print("")
+    }
+    passTimingFrames.removeAll()
+    passTimingOrder.removeAll()
 }
 
 // A filter list also *orders* the run (so an A/B can be repeated in both
@@ -363,6 +436,7 @@ for repeatIndex in 0 ..< matrixRepeats {
                 print(row)
             }
             print("")
+            flushPassTimings()
         }
     }
 }

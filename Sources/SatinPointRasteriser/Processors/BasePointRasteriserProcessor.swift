@@ -41,6 +41,14 @@ class BasePointRasteriserProcessor: ComputeProcessor {
     /// a standalone processor leaves it nil and stays silent as before.
     var diagnosticSink: PointRasteriserDiagnosticSink?
 
+    // MARK: - Pass timing
+
+    /// The owning rasteriser's per-pass GPU timer, so the encoder
+    /// ``encodeIfReady(_:isReady:configure:)`` creates can carry timestamp
+    /// sample-buffer attachments. `nil` (a standalone processor), or the
+    /// recorder with timing off, both take the plain encoder path.
+    var passTimer: PassTimingRecorder?
+
     /// The kernel function Satin actually looks up for this processor:
     /// `label.camelCase + "Update"`. `camelCase` lowercases the **whole** leading
     /// run of capitals, so `LODSelect` resolves to `lodselectUpdate` — not
@@ -147,10 +155,10 @@ class BasePointRasteriserProcessor: ComputeProcessor {
     /// and ends the encoder.
     func encodeIfReady(_ commandBuffer: MTLCommandBuffer, isReady: Bool, configure: (MTLComputeCommandEncoder, MTLComputePipelineState) -> Void = { _, _ in }) {
         reportSetupProblemsIfNeeded()
-        guard isReady,
-              updatePipeline != nil,
-              let computeEncoder = commandBuffer.makeComputeCommandEncoder()
-        else { return }
+        guard isReady, updatePipeline != nil else { return }
+        let made = passTimer?.makeComputeEncoder(commandBuffer, label: label)
+            ?? commandBuffer.makeComputeCommandEncoder()
+        guard let computeEncoder = made else { return }
 
         update()
         computeEncoder.label = label

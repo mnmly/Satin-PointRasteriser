@@ -309,11 +309,60 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     }
 
     /// Point a pass processor's diagnostic sink back here (weakly — the
-    /// rasteriser owns its processors). Every processor below is constructed
-    /// through this, so none of them can fail silently.
+    /// rasteriser owns its processors), and hand it the pass timer so the
+    /// encoder it creates can be timestamped. Every processor below is
+    /// constructed through this, so none of them can fail silently or go
+    /// missing from the timing table.
     private func withDiagnostics<P: BasePointRasteriserProcessor>(_ processor: P) -> P {
         processor.diagnosticSink = { [weak self] diagnostic in self?.record(diagnostic) }
+        processor.passTimer = timingRecorder
         return processor
+    }
+
+    // MARK: - Per-pass GPU timing
+
+    /// Sampling machinery for ``isPassTimingEnabled``. Cheap to build (it probes
+    /// the device and allocates three small counter sample buffers once), and
+    /// completely inert until timing is switched on.
+    private lazy var timingRecorder: PassTimingRecorder = {
+        let recorder = PassTimingRecorder(device: context.device)
+        recorder.labelPrefix = "\(label)."
+        return recorder
+    }()
+
+    /// Sample per-pass GPU timestamps at every internal encoder's stage
+    /// boundaries. **Default `false`, and while off it costs one `Bool` test per
+    /// encoder** — no descriptors, no allocation, no change to dispatch types or
+    /// encoder ordering.
+    ///
+    /// Setting it `true` on a device without
+    /// `MTLCounterSamplingPoint.atStageBoundary` support leaves it `false` and
+    /// records a warning in ``diagnostics``.
+    ///
+    /// - Note: results are only available **after the command buffer completes**,
+    ///   so ``lastPassTimings`` lags the frame you are encoding by at least one
+    ///   frame. Use ``onPassTimings`` if you need them as they land.
+    public var isPassTimingEnabled: Bool {
+        get { timingRecorder.isEnabled }
+        set {
+            timingRecorder.isEnabled = newValue
+            if newValue, !timingRecorder.isEnabled, let reason = timingRecorder.unsupportedReason {
+                reportDiagnostic(.warning, pass: label, reason)
+            }
+        }
+    }
+
+    /// Per-pass GPU times for the most recently **completed** frame, in encode
+    /// order, or empty while ``isPassTimingEnabled`` is off / before the first
+    /// timed command buffer completes. See ``PassTimings``.
+    public var lastPassTimings: [PassTimings] { timingRecorder.snapshot }
+
+    /// Called with each timed frame's per-pass GPU times as the command buffer
+    /// completes — i.e. on Metal's completion-handler thread, **not** the render
+    /// thread. Hop to your own actor before touching UI state.
+    public var onPassTimings: (([PassTimings]) -> Void)? {
+        get { timingRecorder.onTimings }
+        set { timingRecorder.onTimings = newValue }
     }
 
     /// Bumped by every ``update(renderContext:camera:viewport:index:)``; `0` means
@@ -755,13 +804,23 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         if configuration.motionBlur > 0 {
             snapshotDisplacementForMotionBlur(commandBuffer, clouds: clouds)
         }
+
+        // Close the timed frame: snapshot this command buffer's reservations and
+        // resolve them on completion. No-op while timing is off.
+        timingRecorder.finish(commandBuffer)
     }
+
+    /// The pass timer, for the sketch passes (``DisplacementPass`` /
+    /// ``TintPass``), which encode into the same command buffer through their
+    /// own path and would otherwise be missing from the timing table.
+    var passTimingRecorder: PassTimingRecorder { timingRecorder }
 
     /// Blit each cloud's `displacementBuffer` into its per-camera prev buffer
     /// (lazily allocated), for next frame's motion-blur velocity.
     private func snapshotDisplacementForMotionBlur(_ commandBuffer: MTLCommandBuffer, clouds: [PointRasteriserPointCloud]) {
-        guard let key = currentCameraKey, let blit = commandBuffer.makeBlitCommandEncoder() else { return }
-        blit.label = "\(label).MotionBlurDisplacementSnapshot"
+        guard let key = currentCameraKey,
+              let blit = timingRecorder.makeBlitEncoder(commandBuffer, label: "\(label).MotionBlurDisplacementSnapshot")
+        else { return }
         for cloud in clouds {
             guard let src = cloud.displacementBuffer else { continue }
             if cloud.prevDisplacementBuffers[key]?.length != src.length {
@@ -818,8 +877,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         let chunks = selectClouds.map { $0.planLODChunk(pointBudget: budget) }
 
         // Reset back stats only at a sweep start (append accumulates otherwise).
-        if let blit = commandBuffer.makeBlitCommandEncoder() {
-            blit.label = "\(label).LODReset"
+        if let blit = timingRecorder.makeBlitEncoder(commandBuffer, label: "\(label).LODReset") {
             for (cloud, chunk) in zip(selectClouds, chunks) where chunk.startsSweep {
                 guard let stats = cloud.backLodStatsBuffer else { continue }
                 blit.fill(buffer: stats, range: 0 ..< stats.length, value: 0)
@@ -828,8 +886,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         }
 
         // LODSelect this frame's batch chunk into the back set.
-        if let encoder = commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent) {
-            encoder.label = "\(label).LODSelect"
+        if let encoder = timingRecorder.makeComputeEncoder(commandBuffer, label: "\(label).LODSelect", dispatchType: .concurrent) {
             lodSelectProcessor.update()
             for (cloud, chunk) in zip(selectClouds, chunks) where chunk.batchCount > 0 {
                 bindLODSelect(cloud, chunk: chunk)
@@ -839,8 +896,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         }
 
         // Finalize (clamp count + dispatch args) only for sweeps completing now.
-        if let encoder = commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent) {
-            encoder.label = "\(label).LODFinalize"
+        if let encoder = timingRecorder.makeComputeEncoder(commandBuffer, label: "\(label).LODFinalize", dispatchType: .concurrent) {
             lodFinalizeProcessor.update()
             for (cloud, chunk) in zip(selectClouds, chunks) where chunk.completesSweep {
                 lodFinalizeProcessor.lodStatsBuffer = cloud.backLodStatsBuffer
@@ -871,8 +927,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         clearProcessor.pixelCount = scaledPixelSize.width * scaledPixelSize.height
         clearProcessor.update(commandBuffer)
 
-        if let encoder = commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent) {
-            encoder.label = "\(label).Depth"
+        if let encoder = timingRecorder.makeComputeEncoder(commandBuffer, label: "\(label).Depth", dispatchType: .concurrent) {
             depthProcessor.update()
             for cloud in clouds {
                 bindDepth(cloud, pixelBuffer: pixelBuffer)
@@ -881,8 +936,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
             encoder.endEncoding()
         }
 
-        if let encoder = commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent) {
-            encoder.label = "\(label).Color"
+        if let encoder = timingRecorder.makeComputeEncoder(commandBuffer, label: "\(label).Color", dispatchType: .concurrent) {
             colorProcessor.update()
             for cloud in clouds {
                 bindColor(cloud, pixelBuffer: pixelBuffer)
@@ -931,8 +985,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         let pixelCount = scaledPixelSize.width * scaledPixelSize.height
 
         if capabilities.use64BitAtomics, let winner = nearestWinnerBuffer {
-            if let blit = commandBuffer.makeBlitCommandEncoder() {
-                blit.label = "\(label).NearestReset"
+            if let blit = timingRecorder.makeBlitEncoder(commandBuffer, label: "\(label).NearestReset") {
                 blit.fill(buffer: winner, range: 0 ..< winner.length, value: 0)
                 blit.endEncoding()
             }
@@ -950,8 +1003,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
             nearestSplitProcessor.indicesBuffer = indices
             nearestSplitProcessor.update(commandBuffer)
         } else {
-            if let blit = commandBuffer.makeBlitCommandEncoder() {
-                blit.label = "\(label).NearestReset"
+            if let blit = timingRecorder.makeBlitEncoder(commandBuffer, label: "\(label).NearestReset") {
                 blit.fill(buffer: depths, range: 0 ..< depths.length, value: 0)
                 blit.fill(buffer: indices, range: 0 ..< indices.length, value: 0xff)
                 blit.endEncoding()

@@ -149,8 +149,7 @@ final class SketchComputePass {
 
         var infoData = InfoData(pointsPerBatch: UInt32(target.pointsPerBatch), batchCount: UInt32(target.batchCount), totalPoints: UInt32(target.totalPoints))
 
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
-        encoder.label = kind.label
+        guard let encoder = rasteriser.passTimingRecorder.makeComputeEncoder(commandBuffer, label: kind.label) else { return }
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(batchesBuffer, offset: 0, index: SketchPassBufferIndex.batches)
         encoder.setBuffer(xyzLow, offset: 0, index: SketchPassBufferIndex.xyzLow)
