@@ -597,6 +597,62 @@ private func camera(_ context: Context, width: Int, height: Int, position: SIMD3
     #expect(matched, "sweep after restart never produced the correct full-sweep image")
 }
 
+/// Regression: `lodSweepProgress` must read 1 (not 0) once a sweep has completed.
+/// `advanceSweep(after:)` zeroes `sweepCursor` on completion, and a full sweep
+/// never leaves it non-zero, so the old `sweepCursor / batchCount` reported 0 for
+/// "idle/complete" — indistinguishable from "no data yet", and permanently 0 in
+/// the default (non-amortized) mode. Drives the sweep lifecycle directly; no
+/// rendering needed.
+@Test func lodSweepProgressReportsOneWhenCompleteAndZeroBeforeFirstSweep() {
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
+    gpuTestLock.lock(); defer { gpuTestLock.unlock() }
+    let context = Context(device: device, sampleCount: 1, colorPixelFormat: .rgba8Unorm, depthPixelFormat: .depth32Float)
+    // Small pointsPerBatch so the fixture spans several batches (the default
+    // 10240 would pack this grid into a single batch, which can't amortize).
+    var positions: [SIMD3<Float>] = []
+    var colors: [SIMD4<Float>] = []
+    for i in 0 ..< 4096 {
+        let f = Float(i) / 4095
+        positions.append(SIMD3<Float>(f - 0.5, sin(f * 6) * 0.5, cos(f * 6) * 0.5))
+        colors.append(SIMD4<Float>(f, 1 - f, 0.5, 1))
+    }
+    let packed = PackedPointCloudFixtures.pack(positions: positions, colors: colors, pointsPerBatch: 512)
+    let cloud = PointRasteriserPointCloud(context: context, packed: packed)
+    #expect(cloud.batchCount > 1, "fixture must have several batches for a meaningful amortized sweep")
+
+    // No sweep has completed yet → no front data → 0.
+    #expect(cloud.lodSweepProgress == 0, "progress before the first sweep should be 0")
+
+    // Full-sweep mode (budget 0): completes in one chunk, cursor stays 0 → 1.
+    cloud.advanceSweep(after: cloud.planLODChunk(pointBudget: 0))
+    #expect(cloud.hasFrontData)
+    #expect(cloud.sweepCursor == 0)
+    #expect(cloud.lodSweepProgress == 1, "a completed full sweep must report 1, not 0")
+
+    // Amortized mode: mid-sweep reports the fractional cursor, and completion
+    // returns to 1 rather than snapping back to 0.
+    let budget = max(1, packed.pointCount / 4)
+    var sawPartial = false
+    for _ in 0 ..< (cloud.batchCount + 2) {
+        let chunk = cloud.planLODChunk(pointBudget: budget)
+        cloud.advanceSweep(after: chunk)
+        let p = cloud.lodSweepProgress
+        #expect(p >= 0 && p <= 1)
+        if chunk.completesSweep {
+            #expect(p == 1, "completed amortized sweep must report 1")
+            if sawPartial { break }
+        } else {
+            sawPartial = true
+            #expect(p == Float(cloud.sweepCursor) / Float(cloud.batchCount))
+            #expect(p > 0, "an in-flight sweep must report progress above 0")
+        }
+    }
+    #expect(sawPartial, "budget should have amortized the sweep across frames")
+
+    // A replace invalidates the front → back to 0 (not a stale 1).
+    cloud.replacePackedPointCloud(packed)
+    #expect(cloud.lodSweepProgress == 0, "a replaced cloud has no front data yet")
+}
 
 // MARK: - Slice 6: Displacement / Tint / Picking / OIT + motion blur
 
@@ -1311,9 +1367,10 @@ private func dumpPNG(_ r: RenderResult, to url: URL) -> Bool {
         r.configuration.enableCLOD = false
         r.configuration.holeFillIterations = 0
         r.configuration.pointSizeMode = .screenSpace
-        r.configuration.minimumPointSize = 40
-        r.configuration.maximumPointSize = 40
-        r.configuration.pointSizeScale = 1
+        // Screen-space sizing takes the on-screen px diameter straight from
+        // `pointSizeScale` and ignores Min/Max (see `pointFootprintRadius`), so
+        // the large splat this test needs has to come from Scale.
+        r.configuration.pointSizeScale = 40
     }
 
     guard let off = renderOffscreen(device: device, width: 512, height: 512, packed: cloud, configure: { r in

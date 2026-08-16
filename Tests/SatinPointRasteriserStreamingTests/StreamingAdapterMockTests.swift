@@ -157,3 +157,140 @@ private func makeCloud(_ device: MTLDevice, slotCapacity: Int, pointsPerBatch: I
     adapter.setTargetChunkScreenSize(64)
     #expect(source.lastTargetScreenSize == 64)
 }
+
+// MARK: - Sticky error / pool-blocked flag (per-tick semantics)
+
+/// Regression: `lastError` and `uploadBlockedOnFullPool` describe the **most
+/// recent** pump only. Both used to latch — a single slot-pool squeeze pinned the
+/// notice string forever and left `residencyState` reporting
+/// `.settled(.clamped(byPool: true))` for the rest of the process, which the WABF
+/// host reads every frame.
+@Test func adapterClearsTransientErrorAndPoolFlagOnTheNextCleanPump() {
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
+    streamingMockLock.lock(); defer { streamingMockLock.unlock() }
+    let (_, cloud, cam) = makeCloud(device, slotCapacity: 2, pointsPerBatch: 256)
+    let source = MockStreamingSource(info: mockInfo())
+    let adapter = StreamingAdapter(source: source, cloud: cloud)
+    let vp = SIMD2<Float>(256, 256)
+
+    // A fresh, idle pump has nothing to do (early return) → clean state.
+    adapter.update(camera: cam, viewport: vp)
+    #expect(adapter.lastError == nil)
+    #expect(adapter.uploadBlockedOnFullPool == false)
+
+    // Squeeze the pool: 3 chunks into 2 slots → the third starves.
+    source.enqueue(StreamingUpdate(added: [
+        mockChunk(depth: 3, x: 0, points: 200),
+        mockChunk(depth: 3, x: 1, points: 200),
+        mockChunk(depth: 3, x: 2, points: 200),
+    ], removed: []))
+    adapter.update(camera: cam, viewport: vp)
+    #expect(adapter.uploadBlockedOnFullPool, "slot-full tick should raise the pool-blocked flag")
+    #expect(adapter.lastError != nil, "slot-full tick should raise a notice")
+    #expect(adapter.residencyState == .settled(.clamped(byBudget: false, byPool: true)))
+
+    // Free a slot → the parked chunk uploads → both signals must clear.
+    source.enqueue(StreamingUpdate(added: [], removed: [ChunkID(depth: 3, x: 0, y: 0, z: 0)]))
+    adapter.update(camera: cam, viewport: vp)
+    #expect(adapter.pendingUploadCount == 0)
+    #expect(adapter.uploadBlockedOnFullPool == false, "a clean pump must clear the pool-blocked flag")
+    #expect(adapter.lastError == nil, "a clean pump must clear the stale notice")
+    #expect(adapter.residencyState == .settled(.full))
+
+    // A pump with nothing pending (the early-return path) keeps it clear.
+    adapter.update(camera: cam, viewport: vp)
+    #expect(adapter.uploadBlockedOnFullPool == false)
+    #expect(adapter.lastError == nil)
+}
+
+/// Regression: `close()` drops the upload backlog, so it must drop the
+/// "blocked on a full slot pool" verdict with it — a closed adapter has nothing
+/// left to place and must not keep reporting `.clamped(byPool: true)`.
+@Test func adapterCloseClearsPoolBlockedFlag() {
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
+    streamingMockLock.lock(); defer { streamingMockLock.unlock() }
+    let (_, cloud, cam) = makeCloud(device, slotCapacity: 1, pointsPerBatch: 256)
+    let source = MockStreamingSource(info: mockInfo())
+    let adapter = StreamingAdapter(source: source, cloud: cloud)
+    let vp = SIMD2<Float>(256, 256)
+
+    source.enqueue(StreamingUpdate(added: [
+        mockChunk(depth: 3, x: 0, points: 200),
+        mockChunk(depth: 3, x: 1, points: 200),
+    ], removed: []))
+    adapter.update(camera: cam, viewport: vp)
+    #expect(adapter.uploadBlockedOnFullPool)
+    #expect(adapter.pendingUploadCount == 1)
+
+    adapter.close()
+    #expect(source.closed)
+    #expect(adapter.pendingUploadCount == 0, "close drops the backlog")
+    #expect(adapter.uploadBlockedOnFullPool == false, "close must clear the pool-blocked flag")
+    #expect(adapter.lastError == nil, "close must clear the stale notice")
+    #expect(adapter.residencyState == .settled(.full))
+}
+
+// MARK: - Per-tick upload byte budget
+
+/// The per-tick upload budget is measured in **bytes** (the real hitch cost), not
+/// chunks. With a byte budget below one chunk's payload exactly one chunk lands
+/// per tick even though `maxChunkUploadsPerTick` would allow 32 — and progress
+/// still advances, because the first chunk of a tick is always admitted.
+@Test func adapterBoundsUploadsByBytesAndAlwaysAdmitsOneChunk() {
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
+    streamingMockLock.lock(); defer { streamingMockLock.unlock() }
+    let (_, cloud, cam) = makeCloud(device, slotCapacity: 8, pointsPerBatch: 256)
+    let source = MockStreamingSource(info: mockInfo())
+    let adapter = StreamingAdapter(source: source, cloud: cloud)
+    let vp = SIMD2<Float>(256, 256)
+    // 200 points × 17 B = 3400 B per chunk; a 1-byte budget still admits one.
+    adapter.maxUploadBytesPerTick = 1
+    #expect(adapter.maxChunkUploadsPerTick == 32, "chunk cap must not be the limiter here")
+
+    source.enqueue(StreamingUpdate(added: (0 ..< 4).map { mockChunk(depth: 3, x: $0, points: 200) }, removed: []))
+    for tick in 1 ... 4 {
+        adapter.update(camera: cam, viewport: vp)
+        #expect(adapter.residentChunks == tick, "tick \(tick): byte budget should admit exactly one chunk")
+        #expect(adapter.uploadBlockedOnFullPool == false, "byte-budget throttling is not pool starvation")
+    }
+    #expect(adapter.pendingUploadCount == 0)
+
+    // A budget comfortably above the backlog drains it in a single tick.
+    let (_, cloud2, _) = makeCloud(device, slotCapacity: 8, pointsPerBatch: 256)
+    let source2 = MockStreamingSource(info: mockInfo())
+    let adapter2 = StreamingAdapter(source: source2, cloud: cloud2)
+    source2.enqueue(StreamingUpdate(added: (0 ..< 4).map { mockChunk(depth: 3, x: $0, points: 200) }, removed: []))
+    adapter2.update(camera: cam, viewport: vp)
+    #expect(adapter2.residentChunks == 4, "the default 4 MB budget should drain a 13 KB backlog in one tick")
+}
+
+/// `pinnedResidentChunks` is now maintained incrementally; changing
+/// `coarsePinnedDepth` after chunks are resident must still recount correctly.
+@Test func adapterRecountsPinnedChunksWhenPinnedDepthChanges() {
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
+    streamingMockLock.lock(); defer { streamingMockLock.unlock() }
+    let (_, cloud, cam) = makeCloud(device, slotCapacity: 8, pointsPerBatch: 256)
+    let source = MockStreamingSource(info: mockInfo())
+    let adapter = StreamingAdapter(source: source, cloud: cloud)
+    adapter.coarsePinnedDepth = 1
+    let vp = SIMD2<Float>(256, 256)
+
+    source.enqueue(StreamingUpdate(added: [
+        mockChunk(depth: 0, x: 0, points: 100),
+        mockChunk(depth: 1, x: 0, points: 100),
+        mockChunk(depth: 2, x: 0, points: 100),
+        mockChunk(depth: 3, x: 0, points: 100),
+    ], removed: []))
+    adapter.update(camera: cam, viewport: vp)
+    #expect(adapter.pinnedResidentChunks == 2)
+
+    adapter.coarsePinnedDepth = 2
+    #expect(adapter.pinnedResidentChunks == 3, "raising the mirror depth should recount immediately")
+    adapter.coarsePinnedDepth = -1
+    #expect(adapter.pinnedResidentChunks == 0, "no pinning = no pinned coverage")
+
+    adapter.coarsePinnedDepth = 3
+    source.enqueue(StreamingUpdate(added: [], removed: [ChunkID(depth: 3, x: 0, y: 0, z: 0)]))
+    adapter.update(camera: cam, viewport: vp)
+    #expect(adapter.pinnedResidentChunks == 3, "eviction should decrement the incremental count")
+}

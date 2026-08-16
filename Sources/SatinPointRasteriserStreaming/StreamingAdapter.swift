@@ -1,4 +1,5 @@
 import Foundation
+import QuartzCore
 import Satin
 import SatinPointRasteriser
 import SwiftPDAL
@@ -99,7 +100,7 @@ public struct StreamingResidencyTelemetry: Sendable {
     public var totalPendingDroppedByEviction: Int
     /// Ticks on which a pending chunk could not upload (slot pool full).
     public var starvedTickCount: Int
-    /// Last non-fatal notice (e.g. "slot pool full"), if any.
+    /// Non-fatal notice from the most recent pump (e.g. "slot pool full"), if any.
     public var lastError: String?
 
     public init(
@@ -156,11 +157,14 @@ public struct StreamingResidencyTelemetry: Sendable {
 ///   size ``setBudget(bytes:)`` to comfortably exceed the pinned footprint (the
 ///   pinned coarse set is a negligible fraction of the points, so the default
 ///   budgets clear it easily).
-/// * **Throughput** — up to ``maxChunkUploadsPerTick`` decoded chunks are
-///   uploaded per tick (memcpy into the slot pool). The default is generous
-///   because the per-chunk memcpy is cheap (≈170 KB/batch); a low cap was the
-///   integration bottleneck. Uploads are de-duplicated and slot-full requests
-///   are retried on later ticks.
+/// * **Throughput** — decoded chunks are uploaded per tick (memcpy into the slot
+///   pool) until either ``maxUploadBytesPerTick`` bytes have been copied or
+///   ``maxChunkUploadsPerTick`` chunks have been taken, whichever comes first;
+///   at least one chunk always goes through so progress can never stall. The
+///   byte budget is what actually bounds the render-thread hitch — chunk *count*
+///   says nothing about copy cost, since a chunk's payload scales with its point
+///   count. Uploads are de-duplicated and slot-full requests are retried on
+///   later ticks.
 /// * **Slot-granularity starvation guard** — small leaf nodes each occupy a
 ///   whole slot, so the GPU slot pool can fill long before the source's *byte*
 ///   budget does. ``starvedTickCount`` surfaces this so a caller can size
@@ -178,12 +182,27 @@ public final class StreamingAdapter {
     /// ``SwiftPDAL/StreamingOptions/alwaysResidentDepth``; the actual pinning is
     /// enforced by the source (which never evicts pinned nodes), so this value
     /// no longer drives any residency decision. `-1` = no pinning.
-    public var coarsePinnedDepth: Int = 2
+    public var coarsePinnedDepth: Int = 2 {
+        didSet {
+            guard coarsePinnedDepth != oldValue else { return }
+            recomputePinnedResidentChunks()
+        }
+    }
 
     /// Max decoded chunks uploaded to the slot pool per ``update(camera:viewport:)``.
-    /// The per-chunk memcpy is cheap; a low cap was the integration bottleneck.
-    /// `Int.max` uploads the whole backlog each tick.
+    /// A secondary cap: ``maxUploadBytesPerTick`` is the limit that actually
+    /// bounds the hitch. Both apply; whichever is reached first stops the drain.
+    /// `Int.max` defers entirely to the byte budget.
     public var maxChunkUploadsPerTick: Int = 32
+
+    /// Max **payload bytes** memcpy'd into the slot pool per ``pump()`` — the
+    /// bound that actually caps the render-thread upload hitch, since a chunk's
+    /// copy cost scales with its point count (17 B/point) and not with the chunk
+    /// count. Measured against the chunks' own blob sizes as the backlog drains;
+    /// the tick stops once the budget is exceeded, but **at least one chunk is
+    /// always admitted**, so an oversized chunk can never stall the backlog.
+    /// `Int.max` defers entirely to ``maxChunkUploadsPerTick``.
+    public var maxUploadBytesPerTick: Int = 4 * 1024 * 1024
 
     // MARK: - Telemetry (read on the main thread)
 
@@ -193,6 +212,10 @@ public final class StreamingAdapter {
     public private(set) var residentPoints: Int = 0
     /// Resident chunks at depth ≤ ``coarsePinnedDepth`` — the source-pinned
     /// guaranteed-coverage set (only meaningful when the mirror value is set).
+    ///
+    /// Maintained incrementally at chunk add/remove (and recomputed when
+    /// ``coarsePinnedDepth`` changes) rather than by walking the resident map
+    /// every ``pump()``.
     public private(set) var pinnedResidentChunks: Int = 0
     /// Decoded-but-not-yet-uploaded chunks in the adapter's **GPU upload**
     /// backlog (distinct from the source's decode queue — see ``decodePendingRequests``).
@@ -218,20 +241,42 @@ public final class StreamingAdapter {
     /// per-tick cap). With the source settled this state is permanent — nothing
     /// will be evicted to free a slot — so ``isCaughtUp`` treats the placeable
     /// set as complete instead of waiting forever. See ``isCaughtUp``.
+    ///
+    /// Strictly a property of the most recent tick: a `pump()` with nothing
+    /// pending (or that drains cleanly), and ``close()``, all clear it.
     public private(set) var uploadBlockedOnFullPool: Bool = false
     /// Estimated decode throughput in points/second (EMA of the source's
     /// monotonic ``SwiftPDAL/StreamingDecodeStats/decodedPoints``).
     public private(set) var decodedPointsPerSecond: Double = 0
 
-    /// Last non-fatal notice (e.g. "slot pool full").
+    /// Non-fatal notice raised by the **most recent** ``pump()`` (e.g. "slot pool
+    /// full"), or `nil` if that tick was clean. Cleared at the top of every
+    /// `pump()` and by ``close()`` so a one-off squeeze can't pin a stale string
+    /// on a per-frame HUD forever.
     public private(set) var lastError: String?
 
     private var lastDecodedPoints: UInt64 = 0
-    private var lastDecodeSampleTime: Date?
+    /// Monotonic timestamp (`CACurrentMediaTime`) of the last decode-rate sample.
+    /// Monotonic rather than `Date()` so a wall-clock adjustment can't produce a
+    /// nonsensical `dt` (and it is the cheaper read on the per-frame path).
+    private var lastDecodeSampleTime: CFTimeInterval?
 
     public init(source: any StreamingPointCloudSource, cloud: PointRasteriserPointCloud) {
         self.source = source
         self.cloud = cloud
+    }
+
+    /// Rebuild ``pinnedResidentChunks`` from the resident map — only needed when
+    /// ``coarsePinnedDepth`` changes; adds/removes maintain it incrementally.
+    private func recomputePinnedResidentChunks() {
+        pinnedResidentChunks = coarsePinnedDepth < 0
+            ? 0
+            : slotsByChunk.keys.reduce(0) { $1.depth <= coarsePinnedDepth ? $0 + 1 : $0 }
+    }
+
+    /// Whether a chunk counts toward the pinned-coverage telemetry.
+    private func isPinnedDepth(_ id: ChunkID) -> Bool {
+        coarsePinnedDepth >= 0 && id.depth <= coarsePinnedDepth
     }
 
     /// Forwards a byte budget hint to the underlying source.
@@ -382,14 +427,20 @@ public final class StreamingAdapter {
     /// pre-roll can `submit(...)` once and then `pump()` repeatedly (yielding to
     /// let decode workers run) until ``isCaughtUp``.
     public func pump() {
+        // Both are "this tick only" signals: a transient squeeze must not pin a
+        // stale notice (or a stale pool-blocked verdict, which `residencyState`
+        // reads) across every later frame. Re-established below if still true.
+        lastError = nil
+        uploadBlockedOnFullPool = false
+
         // Decode telemetry from the source's authoritative, thread-safe stats.
         // decodedPoints is monotonic → rate = Δpoints / Δt (EMA-smoothed).
         let stats = source.decodeStats()
         decodePendingRequests = stats.pendingRequests
         decodeInFlight = stats.inFlightDecodes
-        let now = Date()
+        let now = CACurrentMediaTime()
         if let last = lastDecodeSampleTime {
-            let dt = now.timeIntervalSince(last)
+            let dt = now - last
             if dt > 0.05, stats.decodedPoints >= lastDecodedPoints {
                 let inst = Double(stats.decodedPoints - lastDecodedPoints) / dt
                 decodedPointsPerSecond = decodedPointsPerSecond == 0 ? inst : decodedPointsPerSecond * 0.8 + inst * 0.2
@@ -413,6 +464,7 @@ public final class StreamingAdapter {
                 if let slots = slotsByChunk.removeValue(forKey: id) {
                     slotsToFree.append(contentsOf: slots)
                     totalChunksEvicted += 1
+                    if isPinnedDepth(id) { pinnedResidentChunks -= 1 }
                 }
             }
             if !delta.removed.isEmpty {
@@ -433,10 +485,15 @@ public final class StreamingAdapter {
             pendingAdds.append(contentsOf: delta.added)
         }
 
-        // Upload decoded chunks, de-duplicating against the resident set.
+        // Upload decoded chunks, de-duplicating against the resident set. Bounded
+        // by bytes (the real hitch cost) with the chunk count as a secondary cap;
+        // the first chunk of a tick always goes through so an oversized chunk
+        // can't park the backlog forever.
         var uploaded = 0
+        var uploadedBytes = 0
         var starvedThisTick = false
         while uploaded < maxChunkUploadsPerTick, pendingCursor < pendingAdds.count {
+            if uploaded > 0, uploadedBytes >= maxUploadBytesPerTick { break }
             let chunk = pendingAdds[pendingCursor]
 
             // Already resident (a pinned chunk the source re-admitted, or a dup).
@@ -470,9 +527,12 @@ public final class StreamingAdapter {
                 commit: false
             )
             slotsByChunk[chunk.id] = slots
+            if isPinnedDepth(chunk.id) { pinnedResidentChunks += 1 }
             totalChunksUploaded += 1
             dirty = true
             uploaded += 1
+            uploadedBytes += chunk.xyzLow.count + chunk.xyzMed.count + chunk.xyzHigh.count
+                + chunk.colors.count + chunk.levels.count
         }
         if starvedThisTick { starvedTickCount += 1 }
         uploadBlockedOnFullPool = starvedThisTick
@@ -489,13 +549,20 @@ public final class StreamingAdapter {
 
         residentChunks = slotsByChunk.count
         residentPoints = cloud.pointCount
-        pinnedResidentChunks = coarsePinnedDepth < 0
-            ? 0
-            : slotsByChunk.keys.reduce(0) { $1.depth <= coarsePinnedDepth ? $0 + 1 : $0 }
     }
 
     /// Closes the underlying source. Idempotent on the source side.
-    public func close() { pendingAdds.removeAll(); pendingCursor = 0; source.close() }
+    ///
+    /// Drops the upload backlog, so the "blocked on a full slot pool" verdict
+    /// (and its notice) goes with it — a closed adapter has nothing left to
+    /// place, and must not keep reporting `.settled(.clamped(byPool: true))`.
+    public func close() {
+        pendingAdds.removeAll()
+        pendingCursor = 0
+        uploadBlockedOnFullPool = false
+        lastError = nil
+        source.close()
+    }
 
     private static func toRasterBatch(_ s: StreamingRasterBatch) -> RasterBatch {
         var b = RasterBatch(

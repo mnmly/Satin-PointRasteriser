@@ -562,6 +562,32 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
         precondition(batches.count <= freeSlots.count, "addBatches: not enough free slots (have \(freeSlots.count), need \(batches.count))")
         guard !batches.isEmpty else { return [] }
 
+        // Pin each blob **once** around the whole batch loop rather than paying a
+        // `Data.withUnsafeBytes` entry per blob per batch (5 × batches closures).
+        let assigned = positionsXYZLow.withUnsafeBytes { (low: UnsafeRawBufferPointer) -> [Int] in
+            positionsXYZMed.withUnsafeBytes { (med: UnsafeRawBufferPointer) -> [Int] in
+                positionsXYZHigh.withUnsafeBytes { (high: UnsafeRawBufferPointer) -> [Int] in
+                    colors.withUnsafeBytes { (col: UnsafeRawBufferPointer) -> [Int] in
+                        levels.withUnsafeBytes { (lvl: UnsafeRawBufferPointer) -> [Int] in
+                            writeBatches(batches, low: low, med: med, high: high, colors: col, levels: lvl)
+                        }
+                    }
+                }
+            }
+        }
+        if commit { flushBatchMirror() }
+        return assigned
+    }
+
+    /// Slot-assign + memcpy loop of ``addBatches``, over already-pinned blobs.
+    private func writeBatches(
+        _ batches: [RasterBatch],
+        low: UnsafeRawBufferPointer,
+        med: UnsafeRawBufferPointer,
+        high: UnsafeRawBufferPointer,
+        colors col: UnsafeRawBufferPointer,
+        levels lvl: UnsafeRawBufferPointer
+    ) -> [Int] {
         var assigned: [Int] = []
         assigned.reserveCapacity(batches.count)
         for batch in batches {
@@ -573,11 +599,11 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
             let count = Int(batch.numPoints)
             precondition(count <= pointsPerBatch, "batch numPoints (\(count)) exceeds slot capacity (\(pointsPerBatch))")
 
-            copySlice(positionsXYZLow, srcOffsetPoints: srcFirst, dstOffsetPoints: dstFirst, count: count, stride: 4, into: xyzLowBuffer)
-            copySlice(positionsXYZMed, srcOffsetPoints: srcFirst, dstOffsetPoints: dstFirst, count: count, stride: 4, into: xyzMedBuffer)
-            copySlice(positionsXYZHigh, srcOffsetPoints: srcFirst, dstOffsetPoints: dstFirst, count: count, stride: 4, into: xyzHighBuffer)
-            copySlice(colors, srcOffsetPoints: srcFirst, dstOffsetPoints: dstFirst, count: count, stride: 4, into: colorsBuffer)
-            copySlice(levels, srcOffsetPoints: srcFirst, dstOffsetPoints: dstFirst, count: count, stride: 1, into: levelsBuffer)
+            copySlice(low, srcOffsetPoints: srcFirst, dstOffsetPoints: dstFirst, count: count, stride: 4, into: xyzLowBuffer)
+            copySlice(med, srcOffsetPoints: srcFirst, dstOffsetPoints: dstFirst, count: count, stride: 4, into: xyzMedBuffer)
+            copySlice(high, srcOffsetPoints: srcFirst, dstOffsetPoints: dstFirst, count: count, stride: 4, into: xyzHighBuffer)
+            copySlice(col, srcOffsetPoints: srcFirst, dstOffsetPoints: dstFirst, count: count, stride: 4, into: colorsBuffer)
+            copySlice(lvl, srcOffsetPoints: srcFirst, dstOffsetPoints: dstFirst, count: count, stride: 1, into: levelsBuffer)
 
             var slotBatch = batch
             slotBatch.firstPoint = UInt32(dstFirst)
@@ -587,7 +613,6 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
             residentBatchCount += 1
             residentPointCount += count
         }
-        if commit { flushBatchMirror() }
         return assigned
     }
 
@@ -664,8 +689,16 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     private static let overflowLog = OSLog(subsystem: "SatinPointRasteriser", category: "LODCapacity")
 
     /// Progress of the in-flight back sweep in `[0, 1]` (1 = idle / complete).
+    ///
+    /// ``advanceSweep(after:)`` resets ``sweepCursor`` to 0 on completion (and a
+    /// full sweep never leaves it non-zero), so a bare `sweepCursor / batchCount`
+    /// would read 0 for "done" as well as "not started". ``hasFrontData``
+    /// disambiguates: it is `false` until the first sweep completes and `true`
+    /// forever after (both amortized and full-sweep modes), so a zero cursor means
+    /// "idle/complete" (1) once there is front data and "no data yet" (0) before.
     public var lodSweepProgress: Float {
-        batchCount > 0 ? Float(sweepCursor) / Float(batchCount) : 1
+        guard batchCount > 0, sweepCursor > 0 else { return hasFrontData ? 1 : 0 }
+        return Float(sweepCursor) / Float(batchCount)
     }
 
     /// Pack-order source index for a front-set LOD point (picking).
@@ -859,17 +892,18 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
         contentGeneration &+= 1
     }
 
-    private func copySlice(_ source: Data, srcOffsetPoints: Int, dstOffsetPoints: Int, count: Int, stride: Int, into buffer: MTLBuffer?) {
+    /// Copy one batch-sized run out of an already-pinned source blob. Identical
+    /// bytes to the previous `Data`-taking form; the `withUnsafeBytes` pin just
+    /// moved up to ``addBatches`` so it is paid once per call, not per batch/blob.
+    private func copySlice(_ source: UnsafeRawBufferPointer, srcOffsetPoints: Int, dstOffsetPoints: Int, count: Int, stride: Int, into buffer: MTLBuffer?) {
         guard let buffer, count > 0 else { return }
         let byteCount = count * stride
         let srcByteOffset = srcOffsetPoints * stride
         let dstByteOffset = dstOffsetPoints * stride
         precondition(srcByteOffset + byteCount <= source.count, "addBatches: source data too small for batch")
         precondition(dstByteOffset + byteCount <= buffer.length, "addBatches: dest buffer too small")
-        source.withUnsafeBytes { srcRaw in
-            let src = srcRaw.baseAddress!.advanced(by: srcByteOffset)
-            buffer.contents().advanced(by: dstByteOffset).copyMemory(from: src, byteCount: byteCount)
-        }
+        let src = source.baseAddress!.advanced(by: srcByteOffset)
+        buffer.contents().advanced(by: dstByteOffset).copyMemory(from: src, byteCount: byteCount)
     }
 }
 
