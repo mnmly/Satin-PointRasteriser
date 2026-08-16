@@ -37,8 +37,11 @@ public struct PointRasteriserConfiguration: Sendable, Equatable {
     /// and color passes (one leader per distinct target pixel performs the
     /// combined max/add). Compile-time specialized via the `PR_SIMD_AGGREGATION`
     /// shader define; results are identical with it on or off (max/add are
-    /// order-independent). Default reflects the Slice-4 benchmark on this class
-    /// of hardware.
+    /// order-independent). Off by default: the raster passes are bandwidth-bound
+    /// on the LOD buffers, so aggregation measures as a wash (within ±3%) at
+    /// every point size and render scale on Apple9-class GPUs, and the plain
+    /// path is the simpler, non-divergent copy of the raster logic. Not yet
+    /// re-measured on pre-Apple9 hardware, where atomic throughput matters more.
     public var enableSimdAggregation: Bool
     /// Footprint sizing mode; see ``PointSizeMode``.
     public var pointSizeMode: PointSizeMode
@@ -153,7 +156,7 @@ public struct PointRasteriserConfiguration: Sendable, Equatable {
         // PointRasteriser-only additions (appended so CR-style calls keep working):
         // SIMD-group pre-aggregation, amortized-LOD per-frame budget, and the
         // VAST 2011 point-rejection controls.
-        enableSimdAggregation: Bool = true,
+        enableSimdAggregation: Bool = false,
         lodPointsPerFrame: Int = 0,
         enablePointRejection: Bool = false,
         rejectionConeThreshold: Float = 0.5,

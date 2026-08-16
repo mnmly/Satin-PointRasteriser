@@ -71,7 +71,7 @@ final class PointRasteriserExampleState {
     // MARK: - Render mode
 
     var renderMode: RenderMode = .highQualityAverage
-    var enableSimdAggregation: Bool = true
+    var enableSimdAggregation: Bool = false
 
     // MARK: - Point sizing
 
