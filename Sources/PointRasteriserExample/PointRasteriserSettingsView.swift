@@ -3,17 +3,16 @@ import AppKit
 import SatinPointRasteriser
 import SwiftUI
 
-/// Settings sheet exposing every ``PointRasteriserConfiguration`` field (plus
+/// Settings form exposing every ``PointRasteriserConfiguration`` field (plus
 /// the DoF recipe and LOD-sweep telemetry), modeled on Satin-ComputeRasteriser's
-/// `SettingsSheet`. Bound directly to the renderer's `@Observable` ``PointRasteriserExampleState``
+/// `SettingsSheet` but presented as a trailing inspector rather than a sheet.
+/// Bound directly to the renderer's `@Observable` ``PointRasteriserExampleState``
 /// — see that type's doc comment for the (small) set of fields deliberately left out.
 struct PointRasteriserSettingsView: View {
     @Bindable var appState: PointRasteriserExampleState
     let renderer: PointRasteriserExampleRenderer
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
             Form {
                 Section("Render mode") {
                     Picker("Mode", selection: $appState.renderMode) {
@@ -191,43 +190,82 @@ struct PointRasteriserSettingsView: View {
                 }
                 #endif
 
-                // Depth of field — translucent defocus (weighted-blended OIT) plus a
-                // jitter spread. Out-of-focus points become see-through and scatter,
-                // so they blend instead of hard-occluding. The band/falloff are
-                // fractions of the focal distance, so they auto-scale to any cloud.
+                // Depth of field — a physically-based thin lens. `f` comes from the
+                // live camera FOV against a fixed 24 mm sensor; the f-stop sets the
+                // aperture radius (scaled by "CoC scale", since a real lens at these
+                // scene scales blurs by barely a pixel). Lens scatter draws one
+                // stochastic aperture sample per point per frame, so a static view
+                // converges to true bokeh under accumulation.
                 Section("Depth of field") {
                     Toggle("Enable", isOn: $appState.dofEnabled)
                     if appState.dofEnabled {
                         Toggle("Translucent (OIT)", isOn: $appState.dofTranslucent)
-                        Toggle("Jitter spread", isOn: $appState.dofJitter)
+                        if appState.dofTranslucent {
+                            // Which of the two translucency implementations is
+                            // live — see `encodeDof` in the renderer.
+                            Text(appState.dofLensScatter
+                                ? "Stochastic (converges with accumulation)"
+                                : "OIT (unordered blend)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Toggle("Lens scatter", isOn: $appState.dofLensScatter)
                         Toggle("Auto focus (cloud centre)", isOn: $appState.dofAutoFocus)
                         if !appState.dofAutoFocus {
                             sliderRow(title: "Focus", value: floatBinding(\.dofFocus),
                                       range: 0 ... Double(max(appState.dofFocusMax, 0.01)),
                                       formatter: { String(format: "%.2f", $0) })
                         }
-                        sliderRow(title: "Band", value: floatBinding(\.dofBand),
-                                  range: 0 ... 0.5, formatter: { String(format: "%.3f", $0) })
-                        sliderRow(title: "Falloff", value: floatBinding(\.dofFalloff),
-                                  range: 0.01 ... 1.0, formatter: { String(format: "%.3f", $0) })
-                        sliderRow(title: "Scatter", value: floatBinding(\.dofScatter),
-                                  range: 0 ... 0.4, formatter: { String(format: "%.3f", $0) })
-                            .disabled(!appState.dofJitter)
+                        // Log slider: the usable f-stop range spans five stops, so a
+                        // linear track would bunch everything wide-open into a sliver.
+                        sliderRow(title: "Aperture", value: logBinding(\.dofFStop, range: 0.7 ... 22),
+                                  range: log2(0.7) ... log2(22),
+                                  formatter: { String(format: "f/%.1f", pow(2, $0)) })
+                        sliderRow(title: "CoC scale", value: floatBinding(\.dofCocScale),
+                                  range: 1 ... 50, formatter: { String(format: "%.1f×", $0) })
+                        Picker("Aperture blades", selection: $appState.dofBlades) {
+                            Text("Circle").tag(0)
+                            ForEach(3 ... 9, id: \.self) { Text("\($0)").tag($0) }
+                        }
+                        // Strength of translucent defocus in both modes: the OIT
+                        // alpha ceiling, and the per-point discard probability
+                        // ceiling when lens scatter makes it stochastic.
                         sliderRow(title: "Max defocus", value: floatBinding(\.dofMaxDefocus),
                                   range: 0 ... 1.0, formatter: { String(format: "%.2f", $0) })
                             .disabled(!appState.dofTranslucent)
+                        // Occlusion cutoff for translucent defocus: points blurrier
+                        // than this stop writing depth, so they neither hide sharp
+                        // geometry behind them nor get culled in front of it. OIT
+                        // only — the stochastic path has no partial-coverage draw
+                        // to threshold, so the slider is inert there.
+                        sliderRow(title: "Occlusion threshold", value: floatBinding(\.dofOcclusionThreshold),
+                                  range: 0.05 ... 1.0, formatter: { String(format: "%.2f", $0) })
+                            .disabled(!appState.dofTranslucent || appState.dofLensScatter)
+                        // Screen-space gather over the resolved image, driven by
+                        // the same thin lens. Max CoC is both the blur ceiling
+                        // and the gather's search radius, so it sets the cost.
+                        Toggle("Post bokeh", isOn: $appState.dofPostBokeh)
+                        Picker("Bokeh samples", selection: $appState.dofSampleCount) {
+                            ForEach([16, 32, 48, 64], id: \.self) { Text("\($0)").tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                        .disabled(!appState.dofPostBokeh)
+                        sliderRow(title: "Max CoC", value: floatBinding(\.dofMaxCocPx),
+                                  range: 4 ... 48, formatter: { String(format: "%.0f px", $0) })
+                            .disabled(!appState.dofPostBokeh)
+                        Toggle("Accumulate when still", isOn: $appState.dofAccumulate)
+                            .disabled(!appState.dofLensScatter && !appState.dofPostBokeh)
+                        if appState.dofAccumulate, appState.dofLensScatter || appState.dofPostBokeh {
+                            LabeledContent("Converged") {
+                                Text("\(appState.dofAccumulatedFrames) samples")
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     }
                 }
             }
             .formStyle(.grouped)
-            .navigationTitle("Settings")
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
-        }
-        .frame(minWidth: 380, minHeight: 480)
     }
 
     /// Bridge a `Float` app-state property to the `Binding<Double>` the sliders use.
@@ -235,6 +273,18 @@ struct PointRasteriserSettingsView: View {
         Binding(
             get: { Double(appState[keyPath: keyPath]) },
             set: { appState[keyPath: keyPath] = Float($0) }
+        )
+    }
+
+    /// Bridge a `Float` app-state property to a `Binding<Double>` in log2 space,
+    /// so the slider track is perceptually even across a wide multiplicative range.
+    private func logBinding(
+        _ keyPath: ReferenceWritableKeyPath<PointRasteriserExampleState, Float>,
+        range: ClosedRange<Float>
+    ) -> Binding<Double> {
+        Binding(
+            get: { Double(log2(min(max(appState[keyPath: keyPath], range.lowerBound), range.upperBound))) },
+            set: { appState[keyPath: keyPath] = min(max(Float(pow(2, $0)), range.lowerBound), range.upperBound) }
         )
     }
 

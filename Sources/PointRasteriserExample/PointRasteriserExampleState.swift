@@ -154,21 +154,57 @@ final class PointRasteriserExampleState {
     /// by the renderer), so the sine stays coherent regardless of world extent.
     var sineDisplacementFrequency: Float = 7.0
 
-    // MARK: - Depth of field (DisplacementPass jitter + TintPass coverage recipe)
+    // MARK: - Depth of field (thin-lens DisplacementPass scatter + TintPass coverage)
 
     var dofEnabled: Bool = false
-    /// Translucent defocus via weighted-blended OIT (``TintPass/alphaIsCoverage``).
-    var dofTranslucent: Bool = true
-    /// Scatter out-of-focus points (``DisplacementPass``).
-    var dofJitter: Bool = true
+    /// Translucent defocus. Alone, that means weighted-blended OIT
+    /// (``TintPass/alphaIsCoverage``); combined with ``dofLensScatter`` the tint
+    /// pass is replaced by stochastic transparency inside the scatter kernel,
+    /// which converges to true alpha compositing under ``dofAccumulate``.
+    /// Off by default: combined with ``dofPostBokeh`` it double-counts defocus
+    /// (points thin out *and* get blurred, darkening over the background).
+    /// Pair it with ``dofLensScatter`` instead.
+    var dofTranslucent: Bool = false
+    /// Stochastic thin-lens aperture scatter (``DisplacementPass``): one aperture
+    /// sample per point per frame, converging to true bokeh under accumulation.
+    /// Off by default so the always-on ``dofPostBokeh`` isn't double-blurred;
+    /// enable for ground-truth stills (with ``dofAccumulate``).
+    var dofLensScatter: Bool = false
     /// Focus on the loaded cloud's centre rather than ``dofFocus``.
     var dofAutoFocus: Bool = true
     var dofFocus: Float = 1.0
     var dofFocusMax: Float = 10
-    var dofBand: Float = 0.04
-    var dofFalloff: Float = 0.25
-    var dofScatter: Float = 0.05
+    /// Lens f-number `N`. Aperture radius `A = (f / (2N)) * dofCocScale`.
+    var dofFStop: Float = 2.0
+    /// Artistic exaggeration of the aperture. A physically exact lens at these
+    /// scene scales yields a ~1 px CoC, so the demo needs a multiplier.
+    var dofCocScale: Float = 8.0
+    /// Aperture shape: `0` = circle, `3…9` = regular N-gon (bladed iris).
+    var dofBlades: Int = 0
+    /// Ceiling on translucent defocus: the OIT alpha a fully blurred point gets,
+    /// and — with ``dofLensScatter`` — its per-frame stochastic discard probability.
     var dofMaxDefocus: Float = 0.85
+    /// ``TintPass/occlusionThreshold``: a defocused point stops occluding (stops
+    /// writing depth) once its circle-of-confusion alpha reaches this. Lower =
+    /// blur bleeds through more geometry; higher = even blurry points stay solid.
+    /// OIT only — inert when ``dofLensScatter`` switches to stochastic transparency.
+    var dofOcclusionThreshold: Float = 0.5
+    /// Post-process scatter-as-gather bokeh over the resolved image: blurs each
+    /// pixel by the circle of confusion reconstructed from the depth texture,
+    /// with foreground/background occlusion layering. Independent of (and
+    /// combinable with) ``dofLensScatter``.
+    var dofPostBokeh: Bool = true
+    /// Taps per pixel in the post-process gather (golden-angle spiral). Higher =
+    /// less residual noise per frame; the accumulation pass averages the rest.
+    var dofSampleCount: Int = 32
+    /// Upper bound on the post-process CoC radius, in pixels. Doubles as the
+    /// gather's search radius, so it bounds the pass's cost as well as its blur.
+    var dofMaxCocPx: Float = 24
+    /// Average successive frames while the image is otherwise static, so the
+    /// one-sample-per-frame aperture scatter converges to ground-truth bokeh.
+    var dofAccumulate: Bool = true
+    /// Read-only: frames folded into the current accumulation (0 = not accumulating).
+    var dofAccumulatedFrames: Int = 0
 
     /// Builds a fresh ``PointRasteriserConfiguration`` from the current state.
     /// `lodCapacity` is intentionally left out; see the type doc comment.
