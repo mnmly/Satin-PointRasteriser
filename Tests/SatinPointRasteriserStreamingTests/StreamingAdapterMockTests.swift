@@ -564,3 +564,412 @@ private func makeCloud(_ device: MTLDevice, slotCapacity: Int, pointsPerBatch: I
     #expect(adapter.isCaughtUp, "isCaughtUp must still settle when chunks are dropped")
     #expect(adapter.residencyState == .settled(.full))
 }
+
+// MARK: - 0.2.x: the re-process seam (lifecycle callbacks + invalidate)
+
+/// Repaint every point of a chunk — a stand-in for a real per-chunk processing
+/// pass, cheap enough to assert on byte-for-byte in the pool's colour buffer.
+private func recoloured(_ chunk: StreamingChunk, _ colour: UInt32) -> StreamingChunk {
+    let points = chunk.totalPointCount
+    var out = Data(count: points * 4)
+    out.withUnsafeMutableBytes { raw in
+        let p = raw.bindMemory(to: UInt32.self)
+        for i in 0 ..< points { p[i] = colour }
+    }
+    return StreamingChunk(
+        id: chunk.id, batches: chunk.batches,
+        xyzLow: chunk.xyzLow, xyzMed: chunk.xyzMed, xyzHigh: chunk.xyzHigh,
+        colors: out, levels: chunk.levels
+    )
+}
+
+/// Read a slot's first `points` colours straight out of the GPU-visible buffer —
+/// the ground truth for "what actually landed in the pool".
+private func slotColours(_ cloud: PointRasteriserPointCloud, slot: Int, points: Int) -> [UInt32] {
+    let base = cloud.colorsBuffer!.contents()
+        .bindMemory(to: UInt32.self, capacity: cloud.batchCount * cloud.pointsPerBatch)
+    return (0 ..< points).map { base[slot * cloud.pointsPerBatch + $0] }
+}
+
+private let redTint: UInt32 = 0xFF_00_00_FF
+private let greenTint: UInt32 = 0xFF_00_FF_00
+
+/// The consumer side-table contract: `onChunkResident` fires exactly once per
+/// uploaded chunk with the slots it took, `onChunkEvicted` fires exactly once
+/// when those slots go away, and a table maintained purely from the two stays in
+/// lockstep with the adapter's own `slots(for:)` / `residentChunkIDs`.
+@Test func chunkLifecycleCallbacksBackAConsumerSideTable() {
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
+    streamingMockLock.lock(); defer { streamingMockLock.unlock() }
+    let (_, cloud, cam) = makeCloud(device, slotCapacity: 8, pointsPerBatch: 256)
+    let source = MockStreamingSource(info: mockInfo())
+    let adapter = StreamingAdapter(source: source, cloud: cloud)
+    let vp = SIMD2<Float>(256, 256)
+
+    // Exactly the fork's `slotsByChunk` — but maintained by the consumer.
+    var table: [ChunkID: [Int]] = [:]
+    var residentCalls: [ChunkID: Int] = [:]
+    var evictCalls: [ChunkID: Int] = [:]
+    adapter.onChunkResident = { chunk, slots in
+        table[chunk.id] = slots
+        residentCalls[chunk.id, default: 0] += 1
+    }
+    adapter.onChunkEvicted = { id in
+        table.removeValue(forKey: id)
+        evictCalls[id, default: 0] += 1
+    }
+
+    // x=3 is dropped by the transform: it must produce no callback at all.
+    adapter.chunkTransform = { $0.id.x == 3 ? nil : $0 }
+
+    source.enqueue(StreamingUpdate(added: (0 ..< 4).map { mockChunk(depth: 3, x: $0, points: 100) }, removed: []))
+    adapter.update(camera: cam, viewport: vp)
+
+    #expect(table.count == 3, "one entry per uploaded chunk; the dropped one must not appear")
+    #expect(residentCalls.values.allSatisfy { $0 == 1 }, "exactly one resident callback per chunk")
+    #expect(residentCalls[ChunkID(depth: 3, x: 3, y: 0, z: 0)] == nil, "a dropped chunk never lands")
+    #expect(evictCalls.isEmpty, "nothing has been evicted yet")
+
+    // The table the callbacks built matches the adapter's own introspection.
+    #expect(Set(table.keys) == adapter.residentChunkIDs)
+    for (id, slots) in table {
+        #expect(adapter.slots(for: id) == slots, "callback slots must match slots(for:)")
+        #expect(slots.count == 1, "a one-batch chunk takes one slot")
+    }
+    #expect(Set(table.values.flatMap { $0 }).count == 3, "slots must be distinct across chunks")
+
+    // Evict one: the entry goes, and only that entry.
+    let evicted = ChunkID(depth: 3, x: 0, y: 0, z: 0)
+    source.enqueue(StreamingUpdate(added: [], removed: [evicted]))
+    adapter.update(camera: cam, viewport: vp)
+
+    #expect(evictCalls == [evicted: 1], "exactly one eviction callback, for the evicted chunk only")
+    #expect(table[evicted] == nil)
+    #expect(adapter.slots(for: evicted) == nil)
+    #expect(Set(table.keys) == adapter.residentChunkIDs)
+    #expect(table.count == 2)
+}
+
+/// A chunk the source evicts *before* it is ever uploaded never became resident,
+/// so it must not fire an eviction callback — a consumer side table has nothing
+/// to drop, and a spurious call would look like a real chunk disappearing.
+@Test func evictionOfANeverUploadedChunkFiresNoCallback() {
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
+    streamingMockLock.lock(); defer { streamingMockLock.unlock() }
+    // 1-slot pool: the second chunk parks in the backlog, un-uploaded.
+    let (_, cloud, cam) = makeCloud(device, slotCapacity: 1, pointsPerBatch: 256)
+    let source = MockStreamingSource(info: mockInfo())
+    let adapter = StreamingAdapter(source: source, cloud: cloud)
+    let vp = SIMD2<Float>(256, 256)
+
+    var evicted: [ChunkID] = []
+    adapter.onChunkEvicted = { evicted.append($0) }
+
+    let parked = ChunkID(depth: 3, x: 1, y: 0, z: 0)
+    source.enqueue(StreamingUpdate(added: [
+        mockChunk(depth: 3, x: 0, points: 100),
+        mockChunk(depth: 3, x: 1, points: 100),
+    ], removed: []))
+    adapter.update(camera: cam, viewport: vp)
+    #expect(adapter.pendingUploadCount == 1)
+
+    source.enqueue(StreamingUpdate(added: [], removed: [parked]))
+    adapter.update(camera: cam, viewport: vp)
+    #expect(evicted.isEmpty, "a decoded-but-never-uploaded chunk was never resident")
+    #expect(adapter.totalPendingDroppedByEviction == 1)
+}
+
+/// The headline: switch the transform, `invalidateResidentChunks()`, pump, and
+/// **every** resident chunk carries the new transform's bytes — with no
+/// re-streaming, no slot leak, and a settled adapter at the end.
+@Test func invalidateReprocessesEveryResidentChunkWithTheNewTransform() {
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
+    streamingMockLock.lock(); defer { streamingMockLock.unlock() }
+    let (_, cloud, cam) = makeCloud(device, slotCapacity: 8, pointsPerBatch: 256)
+    let source = MockStreamingSource(info: mockInfo())
+    let adapter = StreamingAdapter(source: source, cloud: cloud)
+    let vp = SIMD2<Float>(256, 256)
+
+    var table: [ChunkID: [Int]] = [:]
+    adapter.onChunkResident = { table[$0.id] = $1 }
+    adapter.onChunkEvicted = { table.removeValue(forKey: $0) }
+
+    adapter.retainsRawChunks = true
+    var tint = redTint
+    adapter.chunkTransform = { recoloured($0, tint) }
+
+    source.enqueue(StreamingUpdate(added: (0 ..< 4).map { mockChunk(depth: 3, x: $0, points: 100) }, removed: []))
+    adapter.update(camera: cam, viewport: vp)
+
+    #expect(adapter.residentChunks == 4)
+    let freeSlotsWhenFull = cloud.freeSlotCount
+    #expect(freeSlotsWhenFull == 4)
+    for (_, slots) in table {
+        #expect(slotColours(cloud, slot: slots[0], points: 100).allSatisfy { $0 == redTint },
+                "T1's bytes must be what landed")
+    }
+    #expect(adapter.isCaughtUp)
+
+    // Graph edit: swap the transform and invalidate. Nothing changes until pump.
+    tint = greenTint
+    #expect(adapter.invalidateResidentChunks() == 4, "every resident chunk queues")
+    #expect(adapter.pendingReprocessCount == 4)
+    #expect(adapter.pendingUploadCount == 4, "re-processing reuses the ordinary upload backlog")
+    #expect(adapter.isCaughtUp == false, "a queued re-process is outstanding work")
+    #expect(adapter.residencyState == .streaming)
+    #expect(slotColours(cloud, slot: table.values.first![0], points: 100).allSatisfy { $0 == redTint },
+            "invalidate alone must not touch the GPU")
+
+    // The default 4 MB tick budget swallows a 4 × 1.7 KB re-upload in one pump.
+    adapter.update(camera: cam, viewport: vp)
+
+    #expect(adapter.pendingReprocessCount == 0)
+    #expect(adapter.pendingUploadCount == 0)
+    #expect(adapter.residentChunks == 4, "the resident set is replaced, not shrunk")
+    #expect(table.count == 4, "the side table is repopulated with the new slots")
+    #expect(Set(table.keys) == adapter.residentChunkIDs)
+    #expect(cloud.freeSlotCount == freeSlotsWhenFull, "no slot leak across a re-process")
+    #expect(cloud.residentPointCount == 400)
+    for (id, slots) in table {
+        #expect(adapter.slots(for: id) == slots)
+        #expect(slotColours(cloud, slot: slots[0], points: 100).allSatisfy { $0 == greenTint },
+                "chunk \(id) must carry T2's bytes after invalidate")
+    }
+    #expect(adapter.isCaughtUp, "the adapter settles again once the backlog drains")
+    #expect(adapter.telemetry.state == .settled(.full))
+    #expect(adapter.notices.isEmpty)
+    #expect(adapter.totalChunksEvicted == 0, "a re-process is not a source eviction")
+}
+
+/// With retention off — the default — the adapter never kept the pre-transform
+/// bytes, so there is nothing to re-run the transform on. Documented behaviour:
+/// `invalidateResidentChunks()` is a no-op returning `0`, and the pool keeps
+/// whatever T1 put there.
+@Test func invalidateIsANoOpWithoutRawChunkRetention() {
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
+    streamingMockLock.lock(); defer { streamingMockLock.unlock() }
+    let (_, cloud, cam) = makeCloud(device, slotCapacity: 8, pointsPerBatch: 256)
+    let source = MockStreamingSource(info: mockInfo())
+    let adapter = StreamingAdapter(source: source, cloud: cloud)
+    let vp = SIMD2<Float>(256, 256)
+
+    var table: [ChunkID: [Int]] = [:]
+    adapter.onChunkResident = { table[$0.id] = $1 }
+    adapter.onChunkEvicted = { table.removeValue(forKey: $0) }
+
+    #expect(adapter.retainsRawChunks == false, "retention must be opt-in")
+    var tint = redTint
+    adapter.chunkTransform = { recoloured($0, tint) }
+
+    source.enqueue(StreamingUpdate(added: (0 ..< 3).map { mockChunk(depth: 3, x: $0, points: 100) }, removed: []))
+    adapter.update(camera: cam, viewport: vp)
+    #expect(adapter.residentChunks == 3)
+
+    tint = greenTint
+    #expect(adapter.invalidateResidentChunks() == 0, "no retention → nothing to re-process")
+    #expect(adapter.pendingReprocessCount == 0)
+    #expect(adapter.isCaughtUp, "a no-op invalidate leaves no outstanding work")
+
+    adapter.update(camera: cam, viewport: vp)
+    #expect(adapter.residentChunks == 3, "the resident set is untouched")
+    #expect(cloud.freeSlotCount == 5)
+    for (_, slots) in table {
+        #expect(slotColours(cloud, slot: slots[0], points: 100).allSatisfy { $0 == redTint },
+                "the pool must still hold T1's bytes")
+    }
+
+    // Turning retention on does not retroactively capture already-resident
+    // chunks — only ones uploaded from here on.
+    adapter.retainsRawChunks = true
+    #expect(adapter.invalidateResidentChunks() == 0, "retention is not retroactive")
+    source.enqueue(StreamingUpdate(added: [mockChunk(depth: 3, x: 9, points: 100)], removed: []))
+    adapter.update(camera: cam, viewport: vp)
+    #expect(adapter.invalidateResidentChunks() == 1, "only the newly-retained chunk re-processes")
+}
+
+/// Retention follows the **source's** resident set, not the pool's. A chunk the
+/// transform filtered to nothing is still retained, so relaxing the filter and
+/// invalidating brings it back — without re-streaming. (Tracking only the
+/// *uploaded* chunks would strand it until the camera happened to move.)
+@Test func invalidateRevivesChunksThePreviousTransformFilteredAway() {
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
+    streamingMockLock.lock(); defer { streamingMockLock.unlock() }
+    let (_, cloud, cam) = makeCloud(device, slotCapacity: 8, pointsPerBatch: 256)
+    let source = MockStreamingSource(info: mockInfo())
+    let adapter = StreamingAdapter(source: source, cloud: cloud)
+    let vp = SIMD2<Float>(256, 256)
+
+    var table: [ChunkID: [Int]] = [:]
+    adapter.onChunkResident = { table[$0.id] = $1 }
+    adapter.onChunkEvicted = { table.removeValue(forKey: $0) }
+
+    adapter.retainsRawChunks = true
+    // A "filter" that starts by dropping everything above x == 0.
+    var keepThreshold = 0
+    adapter.chunkTransform = { $0.id.x <= keepThreshold ? recoloured($0, redTint) : nil }
+
+    source.enqueue(StreamingUpdate(added: (0 ..< 4).map { mockChunk(depth: 3, x: $0, points: 100) }, removed: []))
+    adapter.update(camera: cam, viewport: vp)
+    #expect(adapter.residentChunks == 1, "3 of 4 chunks filtered away")
+    #expect(table.count == 1)
+    #expect(cloud.freeSlotCount == 7)
+
+    // Relax the filter and invalidate: all four must be re-run, including the
+    // three that never took a slot.
+    keepThreshold = 3
+    #expect(adapter.invalidateResidentChunks() == 4, "filtered-away chunks are still retained")
+    adapter.update(camera: cam, viewport: vp)
+
+    #expect(adapter.residentChunks == 4, "the filtered chunks come back with no re-stream")
+    #expect(table.count == 4)
+    #expect(Set(table.keys) == adapter.residentChunkIDs)
+    #expect(cloud.freeSlotCount == 4, "no slot leak reviving three chunks")
+    #expect(adapter.pendingReprocessCount == 0, "the invalidation marks must all clear")
+    #expect(adapter.isCaughtUp)
+
+    // Tighten it again: the same machinery removes them.
+    keepThreshold = 0
+    #expect(adapter.invalidateResidentChunks() == 4)
+    adapter.update(camera: cam, viewport: vp)
+    #expect(adapter.residentChunks == 1)
+    #expect(table.count == 1)
+    #expect(cloud.freeSlotCount == 7, "re-filtering must return the slots")
+    #expect(adapter.pendingReprocessCount == 0)
+    #expect(adapter.isCaughtUp)
+}
+
+/// A large invalidate must morph across frames, not hitch one: the re-enqueued
+/// chunks flow through the same `maxUploadBytesPerTick` drain as a fresh stream.
+@Test func invalidateSpreadsAcrossPumpTicksUnderASmallByteBudget() {
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
+    streamingMockLock.lock(); defer { streamingMockLock.unlock() }
+    let (_, cloud, cam) = makeCloud(device, slotCapacity: 16, pointsPerBatch: 256)
+    let source = MockStreamingSource(info: mockInfo())
+    let adapter = StreamingAdapter(source: source, cloud: cloud)
+    let vp = SIMD2<Float>(256, 256)
+
+    var table: [ChunkID: [Int]] = [:]
+    adapter.onChunkResident = { table[$0.id] = $1 }
+    adapter.onChunkEvicted = { table.removeValue(forKey: $0) }
+
+    adapter.retainsRawChunks = true
+    var tint = redTint
+    adapter.chunkTransform = { recoloured($0, tint) }
+
+    // Fill in one tick under the default budget…
+    source.enqueue(StreamingUpdate(added: (0 ..< 8).map { mockChunk(depth: 3, x: $0, points: 200) }, removed: []))
+    adapter.update(camera: cam, viewport: vp)
+    #expect(adapter.residentChunks == 8)
+    let freeSlotsWhenFull = cloud.freeSlotCount
+
+    // …then squeeze the budget below one chunk's 3.4 KB payload so exactly one
+    // chunk can be re-processed per tick (one is always admitted).
+    adapter.maxUploadBytesPerTick = 1
+    tint = greenTint
+    #expect(adapter.invalidateResidentChunks() == 8)
+
+    var ticks = 0
+    while adapter.pendingReprocessCount > 0, ticks < 32 {
+        let before = adapter.pendingReprocessCount
+        adapter.update(camera: cam, viewport: vp)
+        ticks += 1
+        #expect(adapter.pendingReprocessCount == before - 1,
+                "tick \(ticks): the byte budget must admit exactly one re-process")
+        // The pool is never left with a hole: each chunk's slots are freed and
+        // refilled inside the same tick.
+        #expect(adapter.residentChunks == 8, "tick \(ticks): the resident set must not dip")
+        #expect(cloud.freeSlotCount == freeSlotsWhenFull, "tick \(ticks): no slot leak mid-drain")
+        #expect(adapter.uploadBlockedOnFullPool == false, "byte-budget pacing is not pool starvation")
+    }
+
+    #expect(ticks == 8, "8 chunks at one per tick — a large invalidate must spread over many ticks")
+    #expect(table.count == 8)
+    for (_, slots) in table {
+        #expect(slotColours(cloud, slot: slots[0], points: 200).allSatisfy { $0 == greenTint })
+    }
+    #expect(adapter.isCaughtUp)
+}
+
+/// Eviction wins over a queued re-process. A chunk the source drops while its
+/// re-process is still in the backlog must lose its slots and its side-table
+/// entry exactly once, must not come back, and must not strand a slot.
+@Test func evictionDuringAnInvalidateWinsAndLeaksNothing() {
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
+    streamingMockLock.lock(); defer { streamingMockLock.unlock() }
+    let (_, cloud, cam) = makeCloud(device, slotCapacity: 8, pointsPerBatch: 256)
+    let source = MockStreamingSource(info: mockInfo())
+    let adapter = StreamingAdapter(source: source, cloud: cloud)
+    let vp = SIMD2<Float>(256, 256)
+
+    var table: [ChunkID: [Int]] = [:]
+    var evictCalls: [ChunkID: Int] = [:]
+    var residentCalls: [ChunkID: Int] = [:]
+    /// Every landing in order, so the test can pick a chunk the re-process
+    /// queue has *not* reached yet (the queue's order follows a dictionary and
+    /// is deliberately not specified).
+    var landings: [ChunkID] = []
+    adapter.onChunkResident = { chunk, slots in
+        table[chunk.id] = slots
+        residentCalls[chunk.id, default: 0] += 1
+        landings.append(chunk.id)
+    }
+    adapter.onChunkEvicted = { id in
+        table.removeValue(forKey: id)
+        evictCalls[id, default: 0] += 1
+    }
+
+    adapter.retainsRawChunks = true
+    var tint = redTint
+    adapter.chunkTransform = { recoloured($0, tint) }
+
+    source.enqueue(StreamingUpdate(added: (0 ..< 4).map { mockChunk(depth: 3, x: $0, points: 200) }, removed: []))
+    adapter.update(camera: cam, viewport: vp)
+    #expect(adapter.residentChunks == 4)
+    #expect(cloud.freeSlotCount == 4)
+
+    // One chunk re-processes per tick, so the eviction below lands while the
+    // rest of the invalidate is still queued.
+    adapter.maxUploadBytesPerTick = 1
+    tint = greenTint
+    #expect(adapter.invalidateResidentChunks() == 4)
+
+    adapter.update(camera: cam, viewport: vp)   // re-processes exactly one chunk
+    #expect(adapter.pendingReprocessCount == 3)
+    #expect(landings.count == 5, "4 initial uploads + 1 re-process")
+
+    // Evict a chunk that is still waiting its turn (i.e. not the one just
+    // re-processed) so the eviction genuinely races a queued re-process.
+    let reprocessedFirst = landings[4]
+    let doomed = (0 ..< 4)
+        .map { ChunkID(depth: 3, x: $0, y: 0, z: 0) }
+        .first { $0 != reprocessedFirst }!
+    #expect(table[doomed] != nil, "the doomed chunk is still resident with its old bytes")
+    source.enqueue(StreamingUpdate(added: [], removed: [doomed]))
+
+    var ticks = 0
+    while adapter.pendingUploadCount > 0, ticks < 32 {
+        adapter.update(camera: cam, viewport: vp)
+        ticks += 1
+    }
+
+    #expect(adapter.pendingReprocessCount == 0, "the evicted chunk must not stay queued forever")
+    #expect(adapter.pendingUploadCount == 0, "its re-enqueued copy must be discarded too")
+    #expect(adapter.residentChunks == 3)
+    #expect(table.count == 3)
+    #expect(table[doomed] == nil, "eviction wins: no side-table entry survives")
+    #expect(adapter.slots(for: doomed) == nil)
+    #expect(evictCalls[doomed] == 1, "one eviction callback, not one per queued re-process")
+    #expect(residentCalls[doomed] == 1, "the doomed chunk landed once and never came back")
+    #expect(cloud.freeSlotCount == 5, "the evicted chunk's slot returns to the pool")
+    #expect(cloud.residentPointCount == 600)
+    for (_, slots) in table {
+        #expect(slotColours(cloud, slot: slots[0], points: 200).allSatisfy { $0 == greenTint },
+                "every surviving chunk still reaches T2")
+    }
+    #expect(adapter.isCaughtUp)
+    #expect(adapter.telemetry.state == .settled(.full))
+
+    // close() releases the retained payloads, so a later invalidate finds nothing.
+    adapter.close()
+    #expect(adapter.invalidateResidentChunks() == 0, "close drops the retained raw chunks")
+}

@@ -335,8 +335,9 @@ public extension StreamingRasterBatch {
 /// (``submit(camera:viewport:)``, ``pump()``, ``close()``, the tuning knobs) and
 /// every telemetry read (``telemetry``, ``notices``, ``residencyState``, the
 /// individual counters) must happen on that one thread — none of the state is
-/// synchronized, and `pump()` mutates all of it. ``chunkTransform`` is invoked
-/// on that same thread, inside `pump()`. Different adapters may be owned by
+/// synchronized, and `pump()` mutates all of it. ``chunkTransform``,
+/// ``onChunkResident`` and ``onChunkEvicted`` are all invoked on that same
+/// thread, inside `pump()`. Different adapters may be owned by
 /// different threads. Snapshot with ``telemetry`` (it is `Sendable`) to hand
 /// values to another thread.
 ///
@@ -374,6 +375,14 @@ public final class StreamingAdapter {
     private var slotsByChunk: [ChunkID: [Int]] = [:]
     private var pendingAdds: [ResidentChunk] = []
     private var pendingCursor: Int = 0
+
+    /// Pre-transform chunks kept alive for ``invalidateResidentChunks()``, one
+    /// per **uploaded** chunk. Only populated while ``retainsRawChunks`` is on.
+    private var retainedChunks: [ChunkID: ResidentChunk] = [:]
+    /// Resident chunk ids queued for re-processing by ``invalidateResidentChunks()``.
+    /// A re-enqueued copy of each sits in ``pendingAdds``; membership here is what
+    /// tells the upload drain "this is a re-process, not a duplicate".
+    private var invalidatedChunks: Set<ChunkID> = []
 
     /// Octree depth (inclusive) treated as "pinned" **for telemetry only** —
     /// used to count ``pinnedResidentChunks`` (the guaranteed-coverage set).
@@ -495,6 +504,149 @@ public final class StreamingAdapter {
     ///   feeding results back through a cheap lookup here. The number of chunks
     ///   passed to it per tick is bounded by ``maxChunkUploadsPerTick``.
     public var chunkTransform: ((StreamingChunk) -> StreamingChunk?)?
+
+    // MARK: - Chunk lifecycle (consumer side tables)
+
+    /// Called immediately after a chunk's batches land in the slot pool, with the
+    /// chunk **as uploaded** (post-``chunkTransform``) and the slot indices it now
+    /// occupies, in batch order — `slots[i]` holds `chunk.batches[i]`.
+    ///
+    /// This is the hook for a consumer side table: a host that computes per-chunk
+    /// data inside ``chunkTransform`` (an evaluated attribute set, a recompaction
+    /// permutation) needs to know *which slots* that data ended up behind, and the
+    /// slots are only assigned after the transform has returned. Pair it with
+    /// ``onChunkEvicted`` to drop the entry again, and the side table stays exactly
+    /// in step with the pool without duplicating the adapter's bookkeeping.
+    ///
+    /// Fires only for chunks that actually reached the pool: never for a chunk the
+    /// transform dropped, filtered to nothing, or that the pool rejected.
+    ///
+    /// The residency key is the **source's** chunk id — the same id
+    /// ``onChunkEvicted`` will later deliver. `chunkTransform` is contractually
+    /// required to leave `id` alone, so `chunk.id` *is* that key; a transform that
+    /// rewrites `id` breaks the pairing (and the adapter's own eviction handling).
+    ///
+    /// - Important: runs on the pump thread, inline in ``pump()``. Keep it cheap —
+    ///   a dictionary insert, not a rebuild. If your table is read from another
+    ///   thread, guard it yourself; the adapter holds no lock.
+    public var onChunkResident: ((_ chunk: StreamingChunk, _ slots: [Int]) -> Void)?
+
+    /// Called when a resident chunk's slots are released, so a consumer side table
+    /// can drop its entry. Fires in exactly three situations:
+    ///
+    /// * the source evicted the node (the camera moved on);
+    /// * ``invalidateResidentChunks()`` retired the resident copy so it can be
+    ///   re-processed — in which case ``onChunkResident`` fires again for the same
+    ///   id once the re-processed chunk lands (possibly on a later tick, and *not
+    ///   at all* if the new transform now drops it);
+    /// * a re-process freed the slots but the pool could not take the new payload,
+    ///   which parks the chunk for a later tick.
+    ///
+    /// Never fires for a chunk that was decoded but never uploaded, and **not** on
+    /// ``close()`` (a closed adapter leaves the pool's contents alone).
+    ///
+    /// - Important: runs on the pump thread, inline in ``pump()``, like
+    ///   ``onChunkResident``.
+    public var onChunkEvicted: ((_ id: ChunkID) -> Void)?
+
+    // MARK: - Re-processing the resident set
+
+    /// Keep each streamed chunk's **pre-transform** payload alive so
+    /// ``invalidateResidentChunks()`` can re-run ``chunkTransform`` over the
+    /// resident set without re-streaming from disk. Off by default.
+    ///
+    /// Retention follows the **source's** resident set, not the pool's: a chunk
+    /// the current transform filtered to nothing is retained too, so relaxing the
+    /// filter and invalidating brings it back. A retained payload is released when
+    /// the source evicts that node (or on ``close()``).
+    ///
+    /// **Why this is opt-in, and what it costs.** SwiftPDAL's driver deliberately
+    /// does not retain decoded payloads (its residency bookkeeping holds ids and
+    /// tick counters only — retaining them "duplicated the entire resident set in
+    /// host memory"), and the source protocol offers no re-delivery of an
+    /// already-published chunk. So the only way to re-process a resident chunk
+    /// without a round trip through the decoder is for *someone* to hold the raw
+    /// bytes, and this flag makes the adapter that someone — in one place, with
+    /// the eviction bookkeeping already correct. Expect roughly the streaming byte
+    /// budget in extra host memory (~17 B/point over the resident set, plus any
+    /// `extraScalars`); the GPU-side cost is unchanged.
+    ///
+    /// Turning it **off** frees everything retained so far. Turning it **on** does
+    /// not retroactively capture chunks that have already streamed in — only
+    /// chunks that pass through the upload drain from then on are retained, and
+    /// ``invalidateResidentChunks()`` silently skips the rest. Set it before the
+    /// first ``pump()`` if you want the whole resident set covered.
+    public var retainsRawChunks: Bool = false {
+        didSet {
+            guard retainsRawChunks != oldValue, !retainsRawChunks else { return }
+            retainedChunks.removeAll()
+        }
+    }
+
+    /// Resident chunks still waiting to be re-processed after
+    /// ``invalidateResidentChunks()``. Drains to zero as ``pump()`` works through
+    /// the re-enqueued backlog; also included in ``pendingUploadCount``.
+    public var pendingReprocessCount: Int { invalidatedChunks.count }
+
+    /// The slot indices a resident chunk occupies, in batch order (`slots[i]`
+    /// holds `batches[i]`), or `nil` if the chunk is not resident.
+    ///
+    /// The pull-based counterpart to ``onChunkResident``: use the callback to
+    /// maintain a table, use this for a one-off query (mapping a picked slot back
+    /// to its chunk, sizing a debug overlay). Read on the pump thread.
+    public func slots(for id: ChunkID) -> [Int]? { slotsByChunk[id] }
+
+    /// Every chunk currently occupying slots in the pool. Read on the pump thread.
+    public var residentChunkIDs: Set<ChunkID> { Set(slotsByChunk.keys) }
+
+    /// Re-run the current ``chunkTransform`` over every retained chunk and replace
+    /// what each one has in the pool — a graph/parameter edit re-colouring or
+    /// re-filtering the visible cloud, with **no re-streaming from disk**.
+    ///
+    /// Requires ``retainsRawChunks``; with retention off this is a **no-op** that
+    /// returns `0` (there is nothing to re-run the transform *on* — see that
+    /// property for why the adapter cannot recover the bytes otherwise).
+    ///
+    /// "Retained" is a superset of "resident": a chunk the previous transform
+    /// filtered to nothing is re-run too, and re-appears if the new transform
+    /// keeps it. Chunks still waiting their *first* upload are skipped — they will
+    /// run the current transform when their turn comes anyway.
+    ///
+    /// Work is spread over subsequent ``pump()`` calls: each invalidated chunk is
+    /// re-enqueued into the ordinary upload backlog, so ``maxUploadBytesPerTick``
+    /// and ``maxChunkUploadsPerTick`` pace the re-upload exactly as they pace a
+    /// fresh stream — invalidating a large resident set morphs it across frames
+    /// instead of hitching one. Nothing changes on the GPU until you pump.
+    ///
+    /// Per chunk, on the tick it comes up: its old slots are freed and
+    /// ``onChunkEvicted`` fires, then the transform runs and — if it returns a
+    /// payload — the result is uploaded and ``onChunkResident`` fires with the new
+    /// slots. A transform that now drops the chunk simply leaves it gone.
+    ///
+    /// If the source evicts a chunk while its re-process is still queued, the
+    /// eviction wins: the queued copy is discarded, its retained bytes are
+    /// released, and `onChunkEvicted` fires once (not twice). Calling this again
+    /// before the queue drains is safe — chunks already queued are not enqueued
+    /// twice, and any chunk still waiting picks up whatever `chunkTransform` is
+    /// installed when its turn comes, so the last edit wins.
+    ///
+    /// - Returns: how many resident chunks were queued for re-processing.
+    @discardableResult
+    public func invalidateResidentChunks() -> Int {
+        guard retainsRawChunks, !retainedChunks.isEmpty else { return 0 }
+        // Chunks still waiting their *first* upload must not be enqueued a second
+        // time — they will run the current transform when their turn comes, so
+        // they are already up to date by construction.
+        let stillPending = Set(pendingAdds[pendingCursor...].lazy.map(\.id))
+        var queued = 0
+        for (id, raw) in retainedChunks {
+            guard !invalidatedChunks.contains(id), !stillPending.contains(id) else { continue }
+            invalidatedChunks.insert(id)
+            pendingAdds.append(raw)
+            queued += 1
+        }
+        return queued
+    }
 
     private var lastDecodedPoints: UInt64 = 0
     /// Monotonic timestamp (`CACurrentMediaTime`) of the last decode-rate sample.
@@ -710,11 +862,19 @@ public final class StreamingAdapter {
             // Apply evictions. Pinned (coarse) nodes never appear in `removed`
             // — the source enforces that — so no special-casing here.
             var slotsToFree: [Int] = []
+            var evictedIDs: [ChunkID] = []
             for id in delta.removed {
+                // Eviction always wins over a queued re-process: drop the retained
+                // bytes and the invalidation mark here, and the re-enqueued copy
+                // below with the rest of the pending backlog. The chunk is gone,
+                // so `onChunkEvicted` fires once and never comes back on its own.
+                retainedChunks.removeValue(forKey: id)
+                invalidatedChunks.remove(id)
                 if let slots = slotsByChunk.removeValue(forKey: id) {
                     slotsToFree.append(contentsOf: slots)
                     totalChunksEvicted += 1
                     if isPinnedDepth(id) { pinnedResidentChunks -= 1 }
+                    evictedIDs.append(id)
                 }
             }
             if !delta.removed.isEmpty {
@@ -731,6 +891,11 @@ public final class StreamingAdapter {
             if !slotsToFree.isEmpty {
                 cloud.removeBatches(slots: slotsToFree, commit: false)
                 dirty = true
+            }
+            // After the pool is consistent, so a callback observing the cloud sees
+            // the freed slots rather than a half-applied delta.
+            if let onChunkEvicted {
+                for id in evictedIDs { onChunkEvicted(id) }
             }
             pendingAdds.append(contentsOf: delta.added)
         }
@@ -751,13 +916,40 @@ public final class StreamingAdapter {
             if processed > 0, uploadedBytes >= maxUploadBytesPerTick { break }
             let queued = pendingAdds[pendingCursor]
 
-            // Already resident (a pinned chunk the source re-admitted, or a dup).
-            // Keyed on the source's id, so this is decided before (and
-            // independently of) any transform.
-            if slotsByChunk[queued.id] != nil {
-                pendingCursor += 1
-                continue
+            // Clear the invalidation mark as soon as the chunk is picked up: from
+            // here on it is mid-flight, not queued, whatever happens to it below.
+            // (An invalidated chunk need not be resident — the previous transform
+            // may have filtered it to nothing — in which case there is nothing to
+            // retire and the ordinary upload path is exactly right.)
+            let isReprocess = invalidatedChunks.remove(queued.id) != nil
+            if let residentSlots = slotsByChunk[queued.id] {
+                // Already resident (a pinned chunk the source re-admitted, or a
+                // dup). Keyed on the source's id, so this is decided before (and
+                // independently of) any transform.
+                guard isReprocess else {
+                    pendingCursor += 1
+                    continue
+                }
+                // A re-process (``invalidateResidentChunks()``). Retire the
+                // resident copy *now* and then fall through to the ordinary
+                // upload path, so the free-slot check, the oversize drop, the
+                // byte budget and the notices all behave identically to a first
+                // upload. If the pool can't take the new payload the chunk simply
+                // parks at the cursor as a non-resident pending chunk — no slots
+                // and no side-table entry are left stranded either way.
+                slotsByChunk.removeValue(forKey: queued.id)
+                if isPinnedDepth(queued.id) { pinnedResidentChunks -= 1 }
+                cloud.removeBatches(slots: residentSlots, commit: false)
+                dirty = true
+                onChunkEvicted?(queued.id)
             }
+
+            // Retain the pre-transform bytes *before* the transform runs, so a
+            // chunk the current transform filters to nothing is still re-runnable
+            // later (relax the filter, invalidate, and it comes back). Retention
+            // therefore tracks the chunks the source has published and not yet
+            // evicted — not merely the ones currently occupying slots.
+            if retainsRawChunks { retainedChunks[queued.id] = queued }
 
             // Per-chunk processing seam. A `nil` return drops the chunk: no
             // slots taken, nothing uploaded, not retried.
@@ -816,6 +1008,7 @@ public final class StreamingAdapter {
             totalChunksUploaded += 1
             dirty = true
             processed += 1
+            onChunkResident?(chunk, slots)
             // Post-transform sizes: what was actually memcpy'd this tick.
             uploadedBytes += chunk.xyzLow.count + chunk.xyzMed.count + chunk.xyzHigh.count
                 + chunk.colors.count + chunk.levels.count
@@ -856,6 +1049,14 @@ public final class StreamingAdapter {
         pendingCursor = 0
         uploadBlockedOnFullPool = false
         notices.removeAll()
+        // The retained payloads exist only to feed ``invalidateResidentChunks()``,
+        // which a closed adapter will never service — releasing them here is the
+        // difference between a closed adapter costing nothing and costing the
+        // whole resident set in host memory. `slotsByChunk` deliberately survives:
+        // closing the source does not empty the pool, and ``onChunkEvicted`` is
+        // documented not to fire on close.
+        retainedChunks.removeAll()
+        invalidatedChunks.removeAll()
         source.close()
     }
 }
