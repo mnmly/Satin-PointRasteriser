@@ -673,16 +673,17 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     public var lodOverflowed: Bool { lodOverflow > 0 }
 
     /// os_log a capacity-overflow warning at most once per cloud (after a sweep
-    /// completes and drains). Called each encode by ``PointRasteriser``.
-    func logOverflowWarningIfNeeded() {
-        guard !overflowWarned else { return }
+    /// completes and drains). Called each encode by ``PointRasteriser``, which
+    /// also routes the returned message — non-nil only on the one call that
+    /// warns — through its diagnostics channel.
+    func logOverflowWarningIfNeeded() -> String? {
+        guard !overflowWarned else { return nil }
         let dropped = lodOverflow
-        guard dropped > 0 else { return }
+        guard dropped > 0 else { return nil }
         overflowWarned = true
-        os_log(
-            "%{public}@: LOD capacity exceeded — dropped ~%d points (capacity %d). Increase lodCapacity at cloud init to avoid scattered black holes.",
-            log: Self.overflowLog, type: .error, label, dropped, lodCapacity
-        )
+        let message = "LOD capacity exceeded — dropped ~\(dropped) points (capacity \(lodCapacity)). Increase lodCapacity at cloud init to avoid scattered black holes."
+        os_log("%{public}@: %{public}@", log: Self.overflowLog, type: .error, label, message)
+        return message
     }
 
     private var overflowWarned = false

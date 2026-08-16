@@ -93,6 +93,17 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     /// rasterisation buffers are sized to this × ``renderScale`` (see
     /// ``scaledPixelSize``); the composite resolves back down to this.
     private var viewport: SIMD4<Float> = .zero
+    /// Drawable scale factor as handed to ``resize(size:scaleFactor:)``.
+    ///
+    /// Unlike ``viewport`` this is **not** self-healed in
+    /// ``update(renderContext:camera:viewport:index:)``, and can't be: Satin's
+    /// `Context` carries no scale factor, `Renderer` never stores the one passed
+    /// to its `resize`, and the only durable accessor (`MetalView.contentScaleFactor`)
+    /// is a view-layer detail the rasteriser has no handle on. Skipping it is
+    /// nonetheless harmless with Satin 20.0.0-Beta-1: its sole consumer is
+    /// `PostProcessEncoder.resize(size:scaleFactor:)`, which forwards only the
+    /// size and drops the scale factor — every internal buffer is sized from
+    /// `viewport × renderScale` instead. Supersample with ``renderScale``.
     private var scaleFactor: Float = 1.0
 
     /// Supersampling factor for the internal point-rasterisation passes. The
@@ -199,6 +210,70 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     /// GPU capability probe, gating the Apple9+ 64-bit nearest fast path.
     public let capabilities: RasteriserCapabilities
 
+    // MARK: - Diagnostics
+
+    /// Non-fatal setup/usage problems detected so far — oldest first, each unique
+    /// `(severity, pass, message)` recorded at most once for the rasteriser's
+    /// lifetime, capped at 64 entries (later ones still reach ``onDiagnostic``).
+    ///
+    /// **Empty after the first ``encode(_:)`` means everything compiled and every
+    /// uniform found its kernel parameter.** A kernel-name mismatch, a shader
+    /// that failed to compile, or a mistyped uniform name otherwise renders as a
+    /// black screen or a dead knob with no other signal, so check this instead of
+    /// guessing.
+    public private(set) var diagnostics: [PointRasteriserDiagnostic] = []
+
+    /// Called once per unique diagnostic, as it is detected — i.e. on whatever
+    /// thread called ``update(renderContext:camera:viewport:index:)`` or
+    /// ``encode(_:)``, typically the render thread. Hop to your own actor before
+    /// touching UI state, and keep the callback cheap.
+    public var onDiagnostic: ((PointRasteriserDiagnostic) -> Void)?
+
+    /// Dedup key set — a diagnostic is a repeatable *condition*, so without this
+    /// a broken pass would append an entry (and fire the callback) every frame.
+    private var seenDiagnostics: Set<PointRasteriserDiagnostic> = []
+    private static let diagnosticsCap = 64
+
+    /// Record a diagnostic, deduplicated. The seam every pass/component reports
+    /// through; ``BasePointRasteriserProcessor`` reaches it via its injected sink.
+    func reportDiagnostic(_ severity: PointRasteriserDiagnostic.Severity, pass: String, _ message: String) {
+        record(PointRasteriserDiagnostic(severity: severity, pass: pass, message: message))
+    }
+
+    private func record(_ diagnostic: PointRasteriserDiagnostic) {
+        guard seenDiagnostics.insert(diagnostic).inserted else { return }
+        // Keep the *first* 64: these are setup problems, so the earliest ones are
+        // the root causes. The callback still sees everything.
+        if diagnostics.count < Self.diagnosticsCap { diagnostics.append(diagnostic) }
+        onDiagnostic?(diagnostic)
+    }
+
+    /// Point a pass processor's diagnostic sink back here (weakly — the
+    /// rasteriser owns its processors). Every processor below is constructed
+    /// through this, so none of them can fail silently.
+    private func withDiagnostics<P: BasePointRasteriserProcessor>(_ processor: P) -> P {
+        processor.diagnosticSink = { [weak self] diagnostic in self?.record(diagnostic) }
+        return processor
+    }
+
+    /// Bumped by every ``update(renderContext:camera:viewport:index:)``; `0` means
+    /// the rasteriser has never been driven.
+    private var updateToken: UInt64 = 0
+
+    /// `encode` before the *first* `update` means the view/projection matrices are
+    /// still identity and the viewport is whatever `resize` left behind: nothing
+    /// will draw. Several encodes after a single update are legitimate (the bench
+    /// does exactly that), so only the never-updated case is reported.
+    private func reportMissingUpdateIfNeeded() {
+        guard updateToken == 0 else { return }
+        reportDiagnostic(.error, pass: label, """
+        encode(_:) was called before update(renderContext:camera:viewport:index:) — \
+        view/projection are identity and the viewport is unset, so nothing will draw. \
+        Call update(...) each frame before encode(...), or add the rasteriser to a \
+        Satin scene so the renderer drives it.
+        """)
+    }
+
     /// Shader hot-reload for the pass processors. Each `live` processor spins up
     /// a `MetalFileCompiler` filesystem watcher over its pipeline directory —
     /// useful while iterating on the kernels, pure overhead in a shipping build,
@@ -209,20 +284,20 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     private static let liveShaders = false
     #endif
 
-    private lazy var lodSelectProcessor = LODSelectProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
-    private lazy var lodFinalizeProcessor = LODDispatchFinalizeProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
-    private lazy var clearProcessor = ClearProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
-    private lazy var depthProcessor = DepthPassProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
-    private lazy var colorProcessor = ColorPassProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
-    private lazy var resolveProcessor = ResolveProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
-    private lazy var holeFillProcessor = HoleFillProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
+    private lazy var lodSelectProcessor = withDiagnostics(LODSelectProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
+    private lazy var lodFinalizeProcessor = withDiagnostics(LODDispatchFinalizeProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
+    private lazy var clearProcessor = withDiagnostics(ClearProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
+    private lazy var depthProcessor = withDiagnostics(DepthPassProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
+    private lazy var colorProcessor = withDiagnostics(ColorPassProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
+    private lazy var resolveProcessor = withDiagnostics(ResolveProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
+    private lazy var holeFillProcessor = withDiagnostics(HoleFillProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
 
     // Nearest-point mode.
-    private lazy var nearestWinner64Processor = NearestWinner64Processor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
-    private lazy var nearestSplitProcessor = NearestSplitProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
-    private lazy var nearestDepthProcessor = NearestDepthProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
-    private lazy var nearestIndexProcessor = NearestIndexProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
-    private lazy var nearestResolveProcessor = NearestResolveProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
+    private lazy var nearestWinner64Processor = withDiagnostics(NearestWinner64Processor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
+    private lazy var nearestSplitProcessor = withDiagnostics(NearestSplitProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
+    private lazy var nearestDepthProcessor = withDiagnostics(NearestDepthProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
+    private lazy var nearestIndexProcessor = withDiagnostics(NearestIndexProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
+    private lazy var nearestResolveProcessor = withDiagnostics(NearestResolveProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
 
     /// The three nearest raster processors that share the projection /
     /// point-size uniforms, hoisted so the per-frame push isn't rebuilding an
@@ -347,6 +422,9 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     }
 
     public override func update(renderContext: Context, camera: Camera, viewport: simd_float4, index: Int) {
+        // Before the visibility guard: the rasteriser *was* driven this frame, and
+        // an invisible-but-driven rasteriser must not look un-driven to `encode`.
+        updateToken &+= 1
         guard visible else { return }
         if self.viewport.z != viewport.z || self.viewport.w != viewport.w {
             self.viewport = viewport
@@ -534,6 +612,9 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     }
 
     public override func encode(_ commandBuffer: MTLCommandBuffer) {
+        // Ahead of the guards below: an un-updated rasteriser fails *at* them
+        // (zero viewport, no resources), which is precisely the silent case.
+        reportMissingUpdateIfNeeded()
         guard visible,
               let pixelBuffer,
               outputTexture != nil,
@@ -547,8 +628,14 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         let clouds = configuration.renderMode == .nearestPoint ? Array(allClouds.prefix(1)) : allClouds
 
         // Warn once per cloud if a completed sweep overflowed its LOD capacity
-        // (reads last frame's drained stats — cheap, no GPU stall).
-        for cloud in allClouds { cloud.logOverflowWarningIfNeeded() }
+        // (reads last frame's drained stats — cheap, no GPU stall). The cloud
+        // os_logs it; route the same message through the diagnostics channel so
+        // it is visible in-process too.
+        for cloud in allClouds {
+            if let warning = cloud.logOverflowWarningIfNeeded() {
+                reportDiagnostic(.warning, pass: cloud.label, warning)
+            }
+        }
 
         // Front end (both modes): reset stats → LODSelect → finalize dispatch args.
         encodeLODCompaction(commandBuffer, clouds: clouds)

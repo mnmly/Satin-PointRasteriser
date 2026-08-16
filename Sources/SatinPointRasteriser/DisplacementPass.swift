@@ -62,7 +62,33 @@ public final class DisplacementPass {
     /// Bind extra uniforms / buffers each frame, after the pass's own bindings.
     public var bindUserBuffers: ((MTLComputeCommandEncoder) -> Void)?
     /// Fired on main after a live-reload rebuilds the pipeline.
+    ///
+    /// - Note: Fires whether the rebuild succeeded or not — read ``isReady`` /
+    ///   ``lastError`` inside the callback to tell the two apart.
     public var onReloaded: (() -> Void)?
+
+    // MARK: - Build state
+
+    /// Why the most recent pipeline build failed, or `nil` if it succeeded.
+    ///
+    /// Cleared by any successful (re)build, so a broken live-reload edit followed
+    /// by a fixed one leaves this `nil` again. Every value set here is also
+    /// reported once through the rasteriser's diagnostics channel (see
+    /// ``PointRasteriser/diagnostics``) tagged `"DisplacementPass"`.
+    public private(set) var lastError: PassError?
+
+    /// Whether this pass has a pipeline and the last build of it succeeded.
+    ///
+    /// **`isReady == false` after construction (and after the first encode) means
+    /// the kernel never compiled — the pass dispatches nothing and displacement
+    /// silently does nothing; check ``lastError``.** A failed *live reload* also
+    /// clears this while keeping the last good pipeline: the pass keeps running
+    /// the previously compiled kernel, so `isReady == false` with a non-nil
+    /// pipeline means "your latest edit didn't take".
+    public var isReady: Bool { pipeline != nil && lastError == nil }
+
+    /// Errors this pass can fail with. See ``PointRasteriserPassError``.
+    public typealias PassError = PointRasteriserPassError
 
     private weak var rasteriser: PointRasteriser?
     private let kernelURL: URL
@@ -162,19 +188,54 @@ public final class DisplacementPass {
         rasteriser?.configuration.applyDisplacement = false
     }
 
-    private func rebuildPipeline() {
+    /// How this pass tags its diagnostics. Several instances usually share it, so
+    /// each message also names the kernel file + function.
+    private static let diagnosticPass = "DisplacementPass"
+
+    /// (Re)build the pipeline from the kernel URL. Runs at construction and on
+    /// every live-reload notification; `internal` so a test can drive a reload
+    /// cycle without waiting on the filesystem watcher.
+    ///
+    /// A failure **keeps the last good pipeline** — a broken edit mid-session
+    /// leaves the previously compiled kernel running instead of silently dropping
+    /// the effect — and records it in ``lastError`` + the rasteriser's
+    /// diagnostics. A success clears ``lastError``.
+    func rebuildPipeline() {
         guard let rasteriser else { return }
         do {
-            let userSource = try compiler.parse(kernelURL)
-            let source = ScrSketchPreamble.displacement + "\n" + userSource
-            let library = try rasteriser.context.device.makeLibrary(source: source, options: nil)
-            guard let function = library.makeFunction(name: kernelName) else {
-                print("[DisplacementPass] kernel '\(kernelName)' not found in \(kernelURL.lastPathComponent)")
-                return
-            }
-            pipeline = try rasteriser.context.device.makeComputePipelineState(function: function)
+            pipeline = try makePipeline(device: rasteriser.context.device)
+            lastError = nil
         } catch {
-            print("[DisplacementPass] pipeline build failed: \(error)")
+            lastError = error
+            // The channel replaces the old print(): a WABF host never sees stdout,
+            // and dedup here is per unique message, so a *different* second failure
+            // (e.g. a compile error after a name typo) still comes through.
+            rasteriser.reportDiagnostic(.error, pass: Self.diagnosticPass, """
+            \(kernelURL.lastPathComponent) [\(kernelName)]: \(error.localizedDescription) \
+            The pass dispatches nothing (or keeps its last good kernel, if a live reload \
+            failed) — check DisplacementPass.isReady / .lastError.
+            """)
+        }
+    }
+
+    private func makePipeline(device: MTLDevice) throws(PassError) -> MTLComputePipelineState {
+        let userSource: String
+        do { userSource = try compiler.parse(kernelURL) } catch {
+            throw .sourceUnavailable(url: kernelURL, underlying: error)
+        }
+
+        let source = ScrSketchPreamble.displacement + "\n" + userSource
+        let library: MTLLibrary
+        do { library = try device.makeLibrary(source: source, options: nil) } catch {
+            throw .compilationFailed(underlying: error)
+        }
+
+        guard let function = library.makeFunction(name: kernelName) else {
+            throw .kernelNotFound(name: kernelName, file: kernelURL.lastPathComponent)
+        }
+
+        do { return try device.makeComputePipelineState(function: function) } catch {
+            throw .pipelineCreationFailed(name: kernelName, underlying: error)
         }
     }
 }

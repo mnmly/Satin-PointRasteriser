@@ -128,6 +128,49 @@ the existing front set when nothing selection-affecting changed. These two count
 how many visible clouds were skipped vs. actually re-selected on the last `encode`, which is
 the cheapest way to confirm a static camera really is paying nothing for LODSelect.
 
+#### Diagnostics
+
+```swift
+public private(set) var diagnostics: [PointRasteriserDiagnostic]
+public var onDiagnostic: ((PointRasteriserDiagnostic) -> Void)?
+
+public struct PointRasteriserDiagnostic: Sendable, Hashable, CustomStringConvertible {
+    public enum Severity: Sendable, Hashable { case warning, error }
+    public let severity: Severity
+    public let pass: String     // "DepthPass", "LODSelect", a cloud's label, …
+    public let message: String
+    public var description: String { "[\(pass)] \(message)" }
+}
+```
+
+Non-fatal setup/usage problems the rasteriser detected. The rasteriser renders what it can;
+diagnostics tell you what silently isn't working — a kernel-name mismatch, a shader that
+failed to compile, a uniform name (or type) that doesn't match the kernel's, or `encode`
+called before the first `update`. All of those otherwise present as a black screen or a dead
+knob with no other signal.
+
+**`diagnostics.isEmpty` after the first `encode(_:)` means everything compiled and every
+uniform found its parameter.** Entries are oldest first, deduplicated (a given
+`(severity, pass, message)` is recorded once per rasteriser lifetime), and capped at 64.
+`onDiagnostic` fires once per unique diagnostic, on the thread that detected it — typically
+the render thread inside `update`/`encode` — so hop to your own actor before touching UI.
+
+```swift
+rasteriser.onDiagnostic = { print("point rasteriser:", $0) }
+// …first frame…
+if !rasteriser.diagnostics.isEmpty { rasteriser.diagnostics.forEach { print($0) } }
+```
+
+A pass with no compiled pipeline names the kernel Satin actually looked for, which is where
+the classic acronym trap shows up: the kernel name is derived from the processor's class name
+and a leading run of capitals is lowercased whole, so `LODSelect` looks for `lodselectUpdate`,
+not `lodSelectUpdate`. The LOD-capacity overflow warning (also `os_log`ged) arrives here as a
+`.warning` tagged with the cloud's label.
+
+Sketch-owned passes report here too: a `DisplacementPass`/`TintPass` whose kernel fails to
+build reports once as `"DisplacementPass"`/`"TintPass"` and exposes the same failure locally as
+`isReady`/`lastError` — see [Pass build state](#pass-build-state-isready--lasterror).
+
 ### `PointRasteriserPointCloud`
 
 `PointRasteriserPointCloud` is a Satin `Object` that owns the GPU buffers for one packed
@@ -343,6 +386,10 @@ public func encode(commandBuffer: MTLCommandBuffer, cloud: PointRasteriserPointC
 public func disable()
 public var bindUserBuffers: ((MTLComputeCommandEncoder) -> Void)?
 public var onReloaded: (() -> Void)?
+
+// Build state (same shape on TintPass)
+public var isReady: Bool                            // pipeline built and last build succeeded
+public private(set) var lastError: PassError?       // typealias for PointRasteriserPassError
 ```
 
 `DisplacementPass` owns the pipeline build (with `MetalFileCompiler` live reload when
@@ -350,6 +397,41 @@ public var onReloaded: (() -> Void)?
 `configuration.applyDisplacement = true` for you. With `cloud: nil` it dispatches for **every**
 cloud on the rasteriser, each with its own auto-allocated buffer. Call `pass.disable()` to
 flip the flag back off without tearing the pass down.
+
+#### Pass build state (`isReady` / `lastError`)
+
+A kernel that never compiled looks exactly like "effect off": the pass no-ops every
+`encode`. `isReady` / `lastError` are the signal.
+
+```swift
+public enum PointRasteriserPassError: LocalizedError {   // DisplacementPass.PassError, TintPass.PassError
+    case sourceUnavailable(url: URL, underlying: Error)      // kernel file (or an #include) unreadable
+    case compilationFailed(underlying: Error)                // MSL didn't compile
+    case kernelNotFound(name: String, file: String)          // no `kernel void <name>` in the file
+    case pipelineCreationFailed(name: String, underlying: Error)
+}
+```
+
+**`isReady == false` after construction means the kernel never compiled — check `lastError`.**
+Every failure is also reported once through [Diagnostics](#diagnostics) as an `.error` tagged
+`"DisplacementPass"` / `"TintPass"`, with the kernel file + function name in the message (hosts
+usually run several passes, so the tag alone doesn't identify the instance). The old `print()`s
+are gone — a host never sees stdout.
+
+Reports happen at *build* time, i.e. inside `init` and inside each live reload, so set
+`rasteriser.onDiagnostic` **before** constructing passes if you want the callback; the
+`rasteriser.diagnostics` array records it either way.
+
+Live reload: a failed rebuild **keeps the last good pipeline** (the previously compiled kernel
+keeps running rather than the effect vanishing mid-session) and sets `lastError`; a later
+successful rebuild clears it and `isReady` returns to `true`. Diagnostics dedup on the exact
+message, so a second, *different* failure still comes through, while re-saving the same broken
+edit doesn't append a new entry — `lastError` is always current regardless.
+
+```swift
+let pass = DisplacementPass(rasteriser: rasteriser, kernelURL: url, live: true)
+pass.onReloaded = { if !pass.isReady { print("displacement reload failed:", pass.lastError!) } }
+```
 
 **Sketch contract** (byte-identical to Satin-ComputeRasteriser's `DisplacementPass` — sketches
 written against the sibling compile unchanged here). The package's `ScrSketchPreamble` is
@@ -447,6 +529,10 @@ treats those points as translucent (skip depth write, accumulate coverage-weight
 of a color mix. This flips `PointRasteriserConfiguration.tintAlphaIsCoverage` on encode —
 see the [Depth of field recipe](#depth-of-field-recipe) below, which combines this with
 `DisplacementPass`.
+
+`TintPass` carries the same `isReady` / `lastError` build state as `DisplacementPass` (see
+[Pass build state](#pass-build-state-isready--lasterror)), reporting failures to the
+diagnostics channel tagged `"TintPass"`.
 
 Buffer slots mirror `DisplacementPass` (`SCR_TINT_BUF_*`; `bufferBatches`…`bufferColors` at
 0–7 with `bufferTints` at 5, and `bufferUser0`…`bufferUser7` at 8–15); the output buffer is
@@ -1118,7 +1204,9 @@ and `padding` fields, and the 32-byte stride, are gone.)
   (`Bundle.module`), same pattern as the sibling — shader errors surface when a pipeline is
   first built (typically at `PointRasteriser.setup()`/first `encode`), not at `swift test`.
   Override the bundle location with `PointRasteriser.pipelinesURL` /
-  `RasteriserCapabilities.pipelinesURL` if you vend the resources yourself.
+  `RasteriserCapabilities.pipelinesURL` if you vend the resources yourself. A pipeline that
+  fails to build is reported through [Diagnostics](#diagnostics) the first time its pass is
+  asked to encode.
 - `PointRasteriser` caches per-viewport GPU resources (pixel buffer, resolve/hole-fill
   textures, nearest-mode scratch buffers) keyed by integer pixel size, LRU-capped at 4, so
   alternating render sizes (e.g. a live drawable vs. an offscreen benchmark target) don't
