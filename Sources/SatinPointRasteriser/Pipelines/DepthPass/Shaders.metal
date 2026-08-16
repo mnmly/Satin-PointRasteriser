@@ -72,12 +72,15 @@ kernel void depthPassUpdate(
         }
         if (valid) {
             for (int oy = -radius; oy <= radius; oy++) {
-                for (int ox = -radius; ox <= radius; ox++) {
-                    if (ox == 0 && oy == 0) { continue; }
-                    if (!insidePointFootprint(int2(ox, oy), radius)) { continue; }
-                    const int2 target = pixelCoord + int2(ox, oy);
-                    if (target.x < 0 || target.x >= uniforms.screenSize.x || target.y < 0 || target.y >= uniforms.screenSize.y) { continue; }
-                    atomic_fetch_max_explicit((device atomic_uint *)&pixels[uint(target.y * uniforms.screenSize.x + target.x)].depth, depth, memory_order_relaxed);
+                const int ty = pixelCoord.y + oy;
+                if (ty < 0 || ty >= uniforms.screenSize.y) { continue; }
+                const int halfW = pointFootprintHalfWidth(oy, radius);
+                const int x0 = max(pixelCoord.x - halfW, 0);
+                const int x1 = min(pixelCoord.x + halfW, uniforms.screenSize.x - 1);
+                const uint rowBase = uint(ty * uniforms.screenSize.x);
+                for (int tx = x0; tx <= x1; tx++) {
+                    if (oy == 0 && tx == pixelCoord.x) { continue; } // centre: simd-reduced above
+                    atomic_fetch_max_explicit((device atomic_uint *)&pixels[rowBase + uint(tx)].depth, depth, memory_order_relaxed);
                 }
             }
         }
@@ -104,11 +107,14 @@ kernel void depthPassUpdate(
 
     const int radius = pointFootprintRadius(point, file, uniforms.viewMatrix, uniforms.projectionMatrix, uniforms.screenSize, uniforms.pointSizeMode, uniforms.minimumPointSize, uniforms.maximumPointSize, uniforms.pointSizeScale);
     for (int oy = -radius; oy <= radius; oy++) {
-        for (int ox = -radius; ox <= radius; ox++) {
-            if (!insidePointFootprint(int2(ox, oy), radius)) { continue; }
-            const int2 target = pixelCoord + int2(ox, oy);
-            if (target.x < 0 || target.x >= uniforms.screenSize.x || target.y < 0 || target.y >= uniforms.screenSize.y) { continue; }
-            atomic_fetch_max_explicit((device atomic_uint *)&pixels[uint(target.y * uniforms.screenSize.x + target.x)].depth, depth, memory_order_relaxed);
+        const int ty = pixelCoord.y + oy;
+        if (ty < 0 || ty >= uniforms.screenSize.y) { continue; }
+        const int halfW = pointFootprintHalfWidth(oy, radius);
+        const int x0 = max(pixelCoord.x - halfW, 0);
+        const int x1 = min(pixelCoord.x + halfW, uniforms.screenSize.x - 1);
+        const uint rowBase = uint(ty * uniforms.screenSize.x);
+        for (int tx = x0; tx <= x1; tx++) {
+            atomic_fetch_max_explicit((device atomic_uint *)&pixels[rowBase + uint(tx)].depth, depth, memory_order_relaxed);
         }
     }
 }

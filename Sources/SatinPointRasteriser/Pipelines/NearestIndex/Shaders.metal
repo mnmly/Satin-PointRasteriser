@@ -45,11 +45,14 @@ kernel void nearestIndexUpdate(
     );
 
     for (int oy = -radius; oy <= radius; oy++) {
-        for (int ox = -radius; ox <= radius; ox++) {
-            if (!insidePointFootprint(int2(ox, oy), radius)) { continue; }
-            const int2 target = pixelCoord + int2(ox, oy);
-            if (target.x < 0 || target.x >= uniforms.screenSize.x || target.y < 0 || target.y >= uniforms.screenSize.y) { continue; }
-            const uint pixelIndex = uint(target.y * uniforms.screenSize.x + target.x);
+        const int ty = pixelCoord.y + oy;
+        if (ty < 0 || ty >= uniforms.screenSize.y) { continue; }
+        const int halfW = pointFootprintHalfWidth(oy, radius);
+        const int x0 = max(pixelCoord.x - halfW, 0);
+        const int x1 = min(pixelCoord.x + halfW, uniforms.screenSize.x - 1);
+        const uint rowBase = uint(ty * uniforms.screenSize.x);
+        for (int tx = x0; tx <= x1; tx++) {
+            const uint pixelIndex = rowBase + uint(tx);
             if (depthUint == depths[pixelIndex]) {
                 atomic_fetch_min_explicit(&indices[pixelIndex], gid, memory_order_relaxed);
             }

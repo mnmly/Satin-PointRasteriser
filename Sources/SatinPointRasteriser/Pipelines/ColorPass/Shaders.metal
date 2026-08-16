@@ -104,12 +104,15 @@ kernel void colorPassUpdate(
         }
         if (valid) {
             for (int oy = -radius; oy <= radius; oy++) {
-                for (int ox = -radius; ox <= radius; ox++) {
-                    if (ox == 0 && oy == 0) { continue; }
-                    if (!insidePointFootprint(int2(ox, oy), radius)) { continue; }
-                    const int2 target = pixelCoord + int2(ox, oy);
-                    if (target.x < 0 || target.x >= uniforms.screenSize.x || target.y < 0 || target.y >= uniforms.screenSize.y) { continue; }
-                    const uint pixelIndex = uint(target.y * uniforms.screenSize.x + target.x);
+                const int ty = pixelCoord.y + oy;
+                if (ty < 0 || ty >= uniforms.screenSize.y) { continue; }
+                const int halfW = pointFootprintHalfWidth(oy, radius);
+                const int x0 = max(pixelCoord.x - halfW, 0);
+                const int x1 = min(pixelCoord.x + halfW, uniforms.screenSize.x - 1);
+                const uint rowBase = uint(ty * uniforms.screenSize.x);
+                for (int tx = x0; tx <= x1; tx++) {
+                    if (oy == 0 && tx == pixelCoord.x) { continue; } // centre: simd-reduced above
+                    const uint pixelIndex = rowBase + uint(tx);
                     const uint cd = pixels[pixelIndex].depth;
                     if (cd == 0u) { continue; }
                     if (ndcZ < uintToDepthReverseZ(cd) * (1.0 - uniforms.depthTolerance)) { continue; }
@@ -203,11 +206,14 @@ kernel void colorPassUpdate(
     for (int s = 0; s < mbSamples; s++) {
         const int2 center = pixelCoord - int2(round(mbStep * float(s)));
         for (int oy = -radius; oy <= radius; oy++) {
-            for (int ox = -radius; ox <= radius; ox++) {
-                if (!insidePointFootprint(int2(ox, oy), radius)) { continue; }
-                const int2 target = center + int2(ox, oy);
-                if (target.x < 0 || target.x >= uniforms.screenSize.x || target.y < 0 || target.y >= uniforms.screenSize.y) { continue; }
-                const uint pixelIndex = uint(target.y * uniforms.screenSize.x + target.x);
+            const int ty = center.y + oy;
+            if (ty < 0 || ty >= uniforms.screenSize.y) { continue; }
+            const int halfW = pointFootprintHalfWidth(oy, radius);
+            const int x0 = max(center.x - halfW, 0);
+            const int x1 = min(center.x + halfW, uniforms.screenSize.x - 1);
+            const uint rowBase = uint(ty * uniforms.screenSize.x);
+            for (int tx = x0; tx <= x1; tx++) {
+                const uint pixelIndex = rowBase + uint(tx);
 
                 // Opaque accumulation (incl. edge-AA) is depth-tested; OIT is not.
                 if (!oit) {
@@ -217,7 +223,9 @@ kernel void colorPassUpdate(
                 }
 
                 if (aa) {
-                    const float cov = pointFootprintCoverage(int2(ox, oy), radius);
+                    // Edge AA still needs the per-cell fractional distance; the
+                    // row bounds only remove the cells whose coverage is 0.
+                    const float cov = pointFootprintCoverage(int2(tx - center.x, oy), radius);
                     if (cov <= 0.0) { continue; }
                     const float w = cov * aN;
                     atomic_fetch_add_explicit((device atomic_uint *)&pixels[pixelIndex].red, uint(cN.x * w * kS + 0.5), memory_order_relaxed);

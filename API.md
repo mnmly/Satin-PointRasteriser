@@ -128,6 +128,56 @@ the existing front set when nothing selection-affecting changed. These two count
 how many visible clouds were skipped vs. actually re-selected on the last `encode`, which is
 the cheapest way to confirm a static camera really is paying nothing for LODSelect.
 
+#### Per-pass GPU timing
+
+```swift
+public var isPassTimingEnabled: Bool                       // default false
+public var lastPassTimings: [PassTimings]                  // most recent COMPLETED frame
+public var onPassTimings: (([PassTimings]) -> Void)?       // fires as each frame completes
+
+public struct PassTimings: Sendable, Equatable {
+    public let label: String            // "Depth", "Color", "LODSelect", …
+    public let gpuMilliseconds: Double  // GPU time between the encoder's stage boundaries
+}
+```
+
+GPU time per internal encoder, sampled with `MTLCounterSampleBuffer` attachments at each
+encoder's stage boundaries. Use it to find which pass a frame is actually spending its time
+in before optimising anything.
+
+```swift
+rasteriser.isPassTimingEnabled = true
+// …a frame or two later…
+for pass in rasteriser.lastPassTimings {
+    print(String(format: "%@ %.3f ms", pass.label, pass.gpuMilliseconds))
+}
+```
+
+- **Off by default, and free while off** — one `Bool` test per encoder. No descriptors, no
+  allocation, and dispatch types / encoder ordering are unchanged, so switching timing on
+  cannot change what is rendered.
+- **One frame of latency.** Timestamps resolve in the command buffer's completion handler, so
+  `lastPassTimings` describes the most recently *completed* frame, not the one you are
+  encoding. It is empty until the first timed command buffer completes. `onPassTimings` fires
+  on Metal's completion thread — hop to your own actor before touching UI.
+- **Sums can exceed the whole-command-buffer time.** Most passes are encoded with
+  `MTLDispatchType.concurrent`, so on Apple9-class hardware neighbouring encoders overlap on
+  the GPU. Treat each entry as that encoder's own busy time and compare entries against each
+  other or against themselves across a change; do not read Σ passes as the frame cost
+  (`cb.gpuEndTime - cb.gpuStartTime` is the frame cost).
+- **Unsupported devices stay off.** Setting `true` where
+  `MTLCounterSamplingPoint.atStageBoundary` is unavailable leaves the flag `false` and records
+  a `.warning` in [`diagnostics`](#diagnostics).
+- Labels are the encoder's, minus the rasteriser's own `label.` prefix. High-quality-average
+  mode reports `LODReset`, `LODSelect`, `LODFinalize`, `Clear`, `Depth`, `Color`, `Resolve`,
+  and `HoleFill`; nearest-point mode reports `NearestReset` plus either `NearestWinner64` or
+  `NearestDepth` + `NearestIndex`, then `NearestSplit` and `NearestResolve`. A pass that
+  batches several clouds into one encoder reports **one** entry; a pass that runs several
+  encoders (hole-fill iterations) reports one entry per encoder, all sharing the same label.
+
+`PointRasteriserBench` exposes the same data: `PR_BENCH_PASS_TIMINGS=1` prints a median
+per-pass breakdown table under each cell's variant table.
+
 #### Diagnostics
 
 ```swift
@@ -1100,6 +1150,143 @@ public extension StreamingRasterBatch { init(_ b: RasterBatch) }
 > bounded per tick by `maxChunkUploadsPerTick`. Keep it fast or the frame hitches — heavy work
 > (a GPU graph evaluation, a full re-pack) belongs on your own queue, with a cheap lookup here
 > feeding the result back in.
+
+### Chunk lifecycle: `onChunkResident` / `onChunkEvicted`
+
+```swift
+public var onChunkResident: ((_ chunk: StreamingChunk, _ slots: [Int]) -> Void)?
+public var onChunkEvicted:  ((_ id: ChunkID) -> Void)?
+
+public func slots(for id: ChunkID) -> [Int]?
+public var residentChunkIDs: Set<ChunkID> { get }
+```
+
+`chunkTransform` tells you *what* a chunk became; these tell you *where it went* and *when it
+left*. `onChunkResident` fires immediately after a chunk's batches land in the pool, with the
+chunk as uploaded (post-transform) and the slot indices it took in batch order — `slots[i]`
+holds `chunk.batches[i]`. `onChunkEvicted` fires when those slots are released.
+
+This is what makes **per-chunk consumer side tables** possible without forking the adapter's
+bookkeeping. A host that computes something inside `chunkTransform` — an evaluated attribute
+set, a recompaction permutation — cannot key it by slot from inside the transform, because
+slots are only assigned afterwards. Keep the payload in a `[ChunkID: …]` dictionary, fill it
+in `onChunkResident`, drop it in `onChunkEvicted`, and the table stays exactly in step with
+the pool. That is enough to build an attribute inspector, or to map a
+`PointRasteriser.pickPointIndex` result back through `slot → chunk → row`.
+
+Rules worth knowing:
+
+- `onChunkResident` fires **only for chunks that reached the pool** — never for one the
+  transform dropped (`nil` or empty `batches`), and never for one the pool rejected.
+- `onChunkEvicted` fires in exactly three situations: the source evicted the node; an
+  `invalidateResidentChunks()` re-process retired the resident copy (a matching
+  `onChunkResident` follows once the new payload lands — possibly on a later tick, and not at
+  all if the new transform drops it); or a re-process freed the slots but the pool could not
+  take the replacement, parking the chunk. It never fires for a decoded-but-never-uploaded
+  chunk (there was no side-table entry), and **not on `close()`** — closing the adapter does
+  not empty the pool.
+- The key is always the **source's** chunk id. Since `chunkTransform` is required to leave
+  `id` alone, `chunk.id` in the resident callback *is* the id `onChunkEvicted` will deliver.
+
+`slots(for:)` and `residentChunkIDs` are the pull-based counterparts, for one-off queries
+rather than a maintained table.
+
+> Both callbacks run on the pump thread, inline in `pump()`, like `chunkTransform`. Keep them
+> to a dictionary insert; if the table is read from another thread, guard it yourself.
+
+### Re-processing the resident set: `invalidateResidentChunks()`
+
+```swift
+public var retainsRawChunks: Bool = false
+@discardableResult public func invalidateResidentChunks() -> Int
+public var pendingReprocessCount: Int { get }
+```
+
+When a graph edit changes what `chunkTransform` *does*, everything already in the pool is
+stale. `invalidateResidentChunks()` re-runs the current transform over every retained chunk
+and replaces its uploaded batches — **without going back to the source or the disk**. It
+returns how many chunks were queued.
+
+"Retained" is a superset of "resident": a chunk the *previous* transform filtered to nothing
+is re-run too, so relaxing a filter brings it back with no re-stream. Chunks still waiting
+their first upload are skipped — they will run the current transform when their turn comes.
+
+**`retainsRawChunks` is required, and off by default.** SwiftPDAL's driver deliberately does
+not retain decoded payloads (its residency bookkeeping holds ids and tick counters only —
+keeping them "duplicated the entire resident set in host memory"), and the source protocol
+offers no way to re-request an already-published chunk. So re-processing without a decode
+round trip means *someone* has to hold the raw bytes. Setting `retainsRawChunks = true` makes
+the adapter that someone — in one place, with the eviction bookkeeping already correct.
+Retention follows the *source's* resident set (a retained payload is released when the source
+evicts that node, or on `close()`), so the cost is roughly the streaming byte budget in extra
+host memory (~17 B/point, plus any `extraScalars`); GPU memory is unchanged. With it off,
+`invalidateResidentChunks()` is a **no-op returning `0`**. Retention is also not retroactive:
+turning it on captures chunks that stream in from then on, not ones already resident — set it
+before the first `pump()` if you want the whole resident set covered. Turning it off releases
+everything retained, as does `close()`.
+
+**Pacing.** Invalidated chunks are re-enqueued into the ordinary upload backlog, so
+`maxUploadBytesPerTick` and `maxChunkUploadsPerTick` throttle the re-upload exactly as they
+throttle a fresh stream: a large invalidate morphs across frames instead of hitching one.
+Nothing changes on the GPU until you `pump()`; `pendingReprocessCount` (also counted in
+`pendingUploadCount`) tracks the drain, and `isCaughtUp` / `residencyState` go back to
+`.streaming` until it finishes.
+
+Per chunk, on the tick its turn comes: the old slots are freed and `onChunkEvicted` fires,
+then the transform runs and — if it returns a payload — the result is uploaded and
+`onChunkResident` fires with the new slots. Slots are freed and refilled inside the same tick,
+so the resident set never dips and no slot leaks. A transform that now drops the chunk simply
+leaves it gone.
+
+**Eviction wins.** If the source evicts a chunk while its re-process is still queued, the
+queued copy is discarded, the retained bytes are released, and `onChunkEvicted` fires once —
+not once per queued copy. Calling `invalidateResidentChunks()` again before the queue drains
+is safe: nothing is enqueued twice, and a chunk still waiting picks up whatever
+`chunkTransform` is installed when its turn arrives, so the last edit wins. A re-process does
+**not** count toward `totalChunksEvicted`, which stays a count of source evictions.
+
+### Replacing a processing fork
+
+If you have forked `StreamingAdapter` to interpose a processing engine (decode → evaluate a
+node graph → recompact → upload) and cache raw chunks for instant re-evaluation, the four
+pieces above are that fork, unforked:
+
+```swift
+let adapter = StreamingAdapter(source: source, cloud: cloud)
+adapter.retainsRawChunks = true          // the fork's rawCache, now in one place
+
+adapter.chunkTransform = { chunk in      // decode → evaluate → recompact → repack
+    guard let evaluated = engine.evaluate(graphs, chunk) else { return nil }
+    sideTable.stage(chunk.id, evaluated) // stash the evaluated set + permutation
+    return evaluated.packedChunk         // nil / empty batches = filtered to nothing
+}
+adapter.onChunkResident = { chunk, slots in sideTable.commit(chunk.id, slots: slots) }
+adapter.onChunkEvicted  = { id in sideTable.remove(id) }
+
+// A modifier-stack edit: swap the graphs and re-run over the resident set.
+graphs = newGraphs
+adapter.invalidateResidentChunks()       // drains across the next few pumps
+```
+
+The mapping from a typical fork:
+
+| Fork member | Package equivalent |
+| --- | --- |
+| `processAndAdd` / `addRaw` (decode → evaluate → upload) | `chunkTransform` |
+| `rawCache` | `retainsRawChunks` |
+| `reapplyStack` + `reprocessQueue` + `drainReprocessQueue` | `invalidateResidentChunks()` + the ordinary `pump()` drain |
+| `slotsByChunk` | `onChunkResident` / `onChunkEvicted`, or `slots(for:)` |
+| `evaluatedCache`, `permByChunk`, `residentRevision` | your own dictionary, maintained from the two callbacks |
+| `pendingAdd` + `addPerTick` | `maxUploadBytesPerTick` / `maxChunkUploadsPerTick` |
+| `lastError` | `notices` (typed, per-tick) + `hasEverDroppedOversizedChunk` |
+
+What stays yours: the engine, the side tables themselves, and any revision counter your
+inspector wants — bump it in the callbacks. The adapter owns residency, slots, pacing and
+telemetry; it does not own your attribute model.
+
+> `chunkTransform` runs on the pump thread. A fork that ran a heavy graph evaluation inline
+> had the same property, so this is not a regression — but it is the reason to keep the
+> transform a cheap lookup into results your own queue produced, if you can.
 
 ### Telemetry
 

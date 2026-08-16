@@ -85,6 +85,10 @@ inline int pointFootprintRadius(
     return clamp(int(ceil(max(pointSize - 1.0, 0.0) * 0.5)), 0, 16);
 }
 
+// Reference definition of the splat disc. The raster passes no longer call it
+// per cell — they derive the same cell set a row at a time via
+// `pointFootprintHalfWidth` below — but it stays as the authoritative predicate
+// that half-width is proven against (`FootprintRowBoundsTests`).
 inline bool insidePointFootprint(int2 offset, int radius) {
     if (radius <= 0) {
         return offset.x == 0 && offset.y == 0;
@@ -93,6 +97,32 @@ inline bool insidePointFootprint(int2 offset, int radius) {
     const float2 p = float2(offset);
     const float r = float(radius) + 0.5;
     return dot(p, p) <= r * r;
+}
+
+// Row bound for the disc footprint: the largest |ox| that `insidePointFootprint`
+// admits on row `oy`, so the raster passes can iterate x ∈ [cx − halfW, cx + halfW]
+// instead of walking the whole (2r+1)² square and rejecting the corners per cell.
+//
+// The two predicates admit *exactly* the same cells. `insidePointFootprint` is
+// integer arithmetic in disguise — ox² + oy² ≤ (r + 0.5)² is exact in `float`
+// for |offset| ≤ 16 — and multiplying through by 4 clears the half:
+//
+//     ox² + oy² ≤ (r + ½)²   ⇔   4ox² ≤ (2r + 1)² − 4oy²   ⇔   |ox| ≤ ⌊√m⌋ >> 1
+//
+// with m = (2r+1)² − 4oy². Since m ≡ 1 (mod 4) it is never a perfect square that
+// the float `sqrt` could straddle at these magnitudes (m ≤ 1089), but the two
+// correction steps make the integer square root exact regardless — they run once
+// per row, not per cell, and `FootprintRowBoundsTests` pins that they never fire.
+// Radius 0 needs no special case: m = 1 → halfW = 0, i.e. the centre pixel only.
+// Returns -1 for a row outside the disc (unreachable for |oy| <= radius).
+inline int pointFootprintHalfWidth(int oy, int radius) {
+    const int diameter = 2 * radius + 1;
+    const int m = diameter * diameter - 4 * oy * oy;
+    if (m < 0) { return -1; }
+    int s = int(sqrt(float(m)));
+    while ((s + 1) * (s + 1) <= m) { s += 1; }
+    while (s > 0 && s * s > m) { s -= 1; }
+    return s >> 1;
 }
 
 // Analytic edge coverage of a splat pixel in [0,1]: 1 across the disc interior,

@@ -41,12 +41,14 @@ kernel void nearestDepthUpdate(
     );
 
     for (int oy = -radius; oy <= radius; oy++) {
-        for (int ox = -radius; ox <= radius; ox++) {
-            if (!insidePointFootprint(int2(ox, oy), radius)) { continue; }
-            const int2 target = pixelCoord + int2(ox, oy);
-            if (target.x < 0 || target.x >= uniforms.screenSize.x || target.y < 0 || target.y >= uniforms.screenSize.y) { continue; }
-            const uint pixelIndex = uint(target.y * uniforms.screenSize.x + target.x);
-            atomic_fetch_max_explicit(&depths[pixelIndex], depthUint, memory_order_relaxed);
+        const int ty = pixelCoord.y + oy;
+        if (ty < 0 || ty >= uniforms.screenSize.y) { continue; }
+        const int halfW = pointFootprintHalfWidth(oy, radius);
+        const int x0 = max(pixelCoord.x - halfW, 0);
+        const int x1 = min(pixelCoord.x + halfW, uniforms.screenSize.x - 1);
+        const uint rowBase = uint(ty * uniforms.screenSize.x);
+        for (int tx = x0; tx <= x1; tx++) {
+            atomic_fetch_max_explicit(&depths[rowBase + uint(tx)], depthUint, memory_order_relaxed);
         }
     }
 }
