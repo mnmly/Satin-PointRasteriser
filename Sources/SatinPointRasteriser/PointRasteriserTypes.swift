@@ -124,20 +124,17 @@ public struct RasterPixel: Sendable {
     public var red: UInt32
     public var green: UInt32
     public var blue: UInt32
+    /// Coverage/alpha accumulator: point count in the plain path, Σα (fixed
+    /// point) in the OIT / edge-antialiasing paths.
     public var count: UInt32
-    /// Σ(coverage·255) accumulated when translucent-defocus is on; 0 otherwise.
-    public var weight: UInt32
-    public var padding: SIMD2<UInt32>
 
     /// Creates a zeroed (or explicitly valued) accumulation cell.
-    public init(depth: UInt32 = 0, red: UInt32 = 0, green: UInt32 = 0, blue: UInt32 = 0, count: UInt32 = 0, weight: UInt32 = 0) {
+    public init(depth: UInt32 = 0, red: UInt32 = 0, green: UInt32 = 0, blue: UInt32 = 0, count: UInt32 = 0) {
         self.depth = depth
         self.red = red
         self.green = green
         self.blue = blue
         self.count = count
-        self.weight = weight
-        self.padding = .zero
     }
 }
 

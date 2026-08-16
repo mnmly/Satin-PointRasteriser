@@ -17,9 +17,13 @@ import simd
 /// depth, color) runs across all visible clouds before the next, so occlusion
 /// is independent of cloud order.
 public final class PointRasteriser: Object, @unchecked Sendable {
-    /// Runtime configuration; setting it re-pushes values to the pass processors.
+    /// Runtime configuration; setting it to a *different* value re-pushes values
+    /// to the pass processors (an unchanged re-assignment is a no-op).
     public var configuration: PointRasteriserConfiguration = .init() {
         didSet {
+            // Callers commonly re-assign an unchanged configuration every frame;
+            // re-pushing every uniform then is pure overhead.
+            guard configuration != oldValue else { return }
             // Selection-affecting changes invalidate any in-flight amortized
             // sweep — restart it so the next completed sweep reflects the change.
             if configuration.enableCLOD != oldValue.enableCLOD
@@ -51,15 +55,39 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     /// Final per-pixel reverse-Z NDC depth (`.r32Float`, private; 0 = no cloud),
     /// consistent with ``outputTexture`` after hole filling.
     public private(set) var depthTexture: MTLTexture?
-    private var pixelBuffer: MTLBuffer?
+
+    /// The active viewport's cache entry; every internal render target below
+    /// reads through it (see ``CachedResources``).
+    private var resources: CachedResources?
+
+    private var pixelBuffer: MTLBuffer? { resources?.pixelBuffer }
 
     // Resolve targets ("A") + hole-fill ping-pong scratch ("B"), for color and
     // depth. Resolve always writes the A textures; hole fill alternates A/B and
-    // the result is published to `outputTexture`/`depthTexture`.
-    private var resolveColorTexture: MTLTexture?
-    private var resolveColorTextureB: MTLTexture?
-    private var resolveDepthTexture: MTLTexture?
-    private var resolveDepthTextureB: MTLTexture?
+    // the result is published to `outputTexture`/`depthTexture`. The B pair is
+    // only touched when hole fill is enabled, so it is allocated on first use.
+    private var resolveColorTexture: MTLTexture? { resources?.colorTexture }
+    private var resolveDepthTexture: MTLTexture? { resources?.depthTexture }
+    private var resolveColorTextureB: MTLTexture? {
+        guard let resources else { return nil }
+        if resources.colorTextureB == nil {
+            resources.colorTextureB = makeOutputTexture(
+                width: resources.width, height: resources.height,
+                label: "\(label).ColorB[\(resources.width)x\(resources.height)]"
+            )
+        }
+        return resources.colorTextureB
+    }
+    private var resolveDepthTextureB: MTLTexture? {
+        guard let resources else { return nil }
+        if resources.depthTextureB == nil {
+            resources.depthTextureB = makeDepthTexture(
+                width: resources.width, height: resources.height,
+                label: "\(label).DepthB[\(resources.width)x\(resources.height)]"
+            )
+        }
+        return resources.depthTextureB
+    }
 
     /// The drawable (composite target) viewport, in pixels. Internal
     /// rasterisation buffers are sized to this × ``renderScale`` (see
@@ -96,44 +124,112 @@ public final class PointRasteriser: Object, @unchecked Sendable {
 
     // Per-viewport resource cache (LRU cap 4), keyed by integer pixel size, so
     // alternating render sizes (e.g. live drawable vs. offline target) don't
-    // reallocate the pixel buffer + textures every frame.
-    private struct CachedResources {
-        var pixelBuffer: MTLBuffer
-        var colorTexture: MTLTexture
-        var colorTextureB: MTLTexture
-        var depthTexture: MTLTexture
-        var depthTextureB: MTLTexture
+    // reallocate the pixel buffer + textures every frame. A reference type so
+    // the mode-specific members can be filled in lazily through the entry the
+    // rasteriser currently holds.
+    private final class CachedResources {
+        let width: Int
+        let height: Int
+        let pixelBuffer: MTLBuffer
+        let colorTexture: MTLTexture
+        let depthTexture: MTLTexture
+        // Hole-fill ping-pong scratch; nil until `holeFillIterations > 0`.
+        var colorTextureB: MTLTexture?
+        var depthTextureB: MTLTexture?
         // Nearest-mode scratch: 64-bit winner (Apple9 path) + uint depth/index
         // (both paths converge here for the shared nearest reject+resolve).
-        var nearestWinnerBuffer: MTLBuffer
-        var nearestDepthBuffer: MTLBuffer
-        var nearestIndexBuffer: MTLBuffer
+        // nil until nearest-point rendering or picking asks for them.
+        var nearestWinnerBuffer: MTLBuffer?
+        var nearestDepthBuffer: MTLBuffer?
+        var nearestIndexBuffer: MTLBuffer?
+
+        init(width: Int, height: Int, pixelBuffer: MTLBuffer, colorTexture: MTLTexture, depthTexture: MTLTexture) {
+            self.width = width
+            self.height = height
+            self.pixelBuffer = pixelBuffer
+            self.colorTexture = colorTexture
+            self.depthTexture = depthTexture
+        }
     }
     private var resourceCache: [SIMD2<Int32>: CachedResources] = [:]
     private var resourceCacheLRU: [SIMD2<Int32>] = []
     private static let resourceCacheCap = 4
 
-    private var nearestWinnerBuffer: MTLBuffer?
-    private var nearestDepthBuffer: MTLBuffer?
-    private var nearestIndexBuffer: MTLBuffer?
+    // Nearest-mode scratch for the active viewport, allocated on first use.
+    private var nearestWinnerBuffer: MTLBuffer? {
+        guard let resources else { return nil }
+        if resources.nearestWinnerBuffer == nil {
+            resources.nearestWinnerBuffer = makeNearestBuffer(
+                resources, stride: MemoryLayout<UInt64>.stride,
+                label: "\(label).NearestWinner[\(resources.width)x\(resources.height)]"
+            )
+        }
+        return resources.nearestWinnerBuffer
+    }
+    private var nearestDepthBuffer: MTLBuffer? {
+        guard let resources else { return nil }
+        if resources.nearestDepthBuffer == nil {
+            resources.nearestDepthBuffer = makeNearestBuffer(
+                resources, stride: MemoryLayout<UInt32>.stride,
+                label: "\(label).NearestDepth[\(resources.width)x\(resources.height)]"
+            )
+        }
+        return resources.nearestDepthBuffer
+    }
+    private var nearestIndexBuffer: MTLBuffer? {
+        guard let resources else { return nil }
+        if resources.nearestIndexBuffer == nil {
+            resources.nearestIndexBuffer = makeNearestBuffer(
+                resources, stride: MemoryLayout<UInt32>.stride,
+                label: "\(label).NearestIndex[\(resources.width)x\(resources.height)]"
+            )
+        }
+        return resources.nearestIndexBuffer
+    }
+
+    private func makeNearestBuffer(_ resources: CachedResources, stride: Int, label: String) -> MTLBuffer? {
+        let buffer = context.device.makeBuffer(
+            length: resources.width * resources.height * stride,
+            options: .storageModePrivate
+        )
+        buffer?.label = label
+        return buffer
+    }
 
     /// GPU capability probe, gating the Apple9+ 64-bit nearest fast path.
     public let capabilities: RasteriserCapabilities
 
-    private lazy var lodSelectProcessor = LODSelectProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: true)
-    private lazy var lodFinalizeProcessor = LODDispatchFinalizeProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: true)
-    private lazy var clearProcessor = ClearProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: true)
-    private lazy var depthProcessor = DepthPassProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: true)
-    private lazy var colorProcessor = ColorPassProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: true)
-    private lazy var resolveProcessor = ResolveProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: true)
-    private lazy var holeFillProcessor = HoleFillProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: true)
+    /// Shader hot-reload for the pass processors. Each `live` processor spins up
+    /// a `MetalFileCompiler` filesystem watcher over its pipeline directory —
+    /// useful while iterating on the kernels, pure overhead in a shipping build,
+    /// so it follows the build configuration.
+    #if DEBUG
+    private static let liveShaders = true
+    #else
+    private static let liveShaders = false
+    #endif
+
+    private lazy var lodSelectProcessor = LODSelectProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
+    private lazy var lodFinalizeProcessor = LODDispatchFinalizeProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
+    private lazy var clearProcessor = ClearProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
+    private lazy var depthProcessor = DepthPassProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
+    private lazy var colorProcessor = ColorPassProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
+    private lazy var resolveProcessor = ResolveProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
+    private lazy var holeFillProcessor = HoleFillProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
 
     // Nearest-point mode.
-    private lazy var nearestWinner64Processor = NearestWinner64Processor(device: context.device, pipelinesURL: Self.pipelinesURL, live: true)
-    private lazy var nearestSplitProcessor = NearestSplitProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: true)
-    private lazy var nearestDepthProcessor = NearestDepthProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: true)
-    private lazy var nearestIndexProcessor = NearestIndexProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: true)
-    private lazy var nearestResolveProcessor = NearestResolveProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: true)
+    private lazy var nearestWinner64Processor = NearestWinner64Processor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
+    private lazy var nearestSplitProcessor = NearestSplitProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
+    private lazy var nearestDepthProcessor = NearestDepthProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
+    private lazy var nearestIndexProcessor = NearestIndexProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
+    private lazy var nearestResolveProcessor = NearestResolveProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders)
+
+    /// The three nearest raster processors that share the projection /
+    /// point-size uniforms, hoisted so the per-frame push isn't rebuilding an
+    /// array literal (and its existential boxes) every call.
+    private lazy var nearestRasterProcessors: [NearestRasterProcessor] = [
+        nearestWinner64Processor, nearestDepthProcessor, nearestIndexProcessor,
+    ]
 
     // Tracks the SIMD-aggregation define currently compiled into depth/color, so
     // toggling `configuration.enableSimdAggregation` only recompiles on change.
@@ -287,67 +383,74 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         lodSelectProcessor.enableCLOD = configuration.enableCLOD
         lodSelectProcessor.lodDither = configuration.enableLODDither
 
-        depthProcessor.screenSize = screenSize
-        depthProcessor.viewMatrix = camera.viewMatrix
-        depthProcessor.projectionMatrix = camera.projectionMatrix
-        depthProcessor.pointSizeMode = configuration.pointSizeMode
-        depthProcessor.minimumPointSize = scaledMinPointSize
-        depthProcessor.maximumPointSize = scaledMaxPointSize
-        depthProcessor.pointSizeScale = scaledPointSizeScale
-
-        colorProcessor.screenSize = screenSize
-        colorProcessor.viewMatrix = camera.viewMatrix
-        colorProcessor.projectionMatrix = camera.projectionMatrix
-        colorProcessor.pointSizeMode = configuration.pointSizeMode
-        colorProcessor.minimumPointSize = scaledMinPointSize
-        colorProcessor.maximumPointSize = scaledMaxPointSize
-        colorProcessor.pointSizeScale = scaledPointSizeScale
-        colorProcessor.depthTolerance = configuration.depthTolerance
-        colorProcessor.colorizeChunks = configuration.colorizeChunks
-        colorProcessor.colorizeOverdraw = configuration.colorizeOverdraw
-        colorProcessor.antialiasEdges = configuration.pointEdgeAntialiasing
-
-        // Per-point feature flags (identical on depth + color so occlusion agrees).
-        let motionBlurOn = configuration.motionBlur > 0
-        let coverage = (configuration.applyTint && configuration.tintAlphaIsCoverage) || motionBlurOn
-        depthProcessor.applyDisplacement = configuration.applyDisplacement
-        depthProcessor.applyTint = configuration.applyTint
-        depthProcessor.tintAlphaIsCoverage = configuration.tintAlphaIsCoverage
-        colorProcessor.applyDisplacement = configuration.applyDisplacement
-        colorProcessor.applyTint = configuration.applyTint
-        colorProcessor.tintAlphaIsCoverage = configuration.tintAlphaIsCoverage
-        colorProcessor.motionBlur = configuration.motionBlur
-        colorProcessor.motionBlurSamples = configuration.motionBlurSamples
-        colorProcessor.motionBlurMaxSpread = configuration.motionBlurMaxSpread
-
         let invProjection = camera.projectionMatrix.inverse
         // projectionMatrix[3][3] == 1 for orthographic, 0 for perspective.
         let isOrthographic = camera.projectionMatrix[3][3] == 1.0
-        resolveProcessor.invProjectionMatrix = invProjection
-        resolveProcessor.enablePointRejection = configuration.enablePointRejection
-        resolveProcessor.rejectionConeThreshold = configuration.rejectionConeThreshold
-        resolveProcessor.depthTolerance = configuration.depthTolerance
-        resolveProcessor.isOrthographic = isOrthographic
-        resolveProcessor.coverageEnabled = coverage
-        resolveProcessor.edgeAntialias = configuration.pointEdgeAntialiasing
 
-        // Nearest-mode processors share the projection / point-size uniforms.
-        for processor in [nearestWinner64Processor, nearestDepthProcessor, nearestIndexProcessor] as [NearestRasterProcessor] {
-            processor.screenSize = screenSize
-            processor.viewMatrix = camera.viewMatrix
-            processor.projectionMatrix = camera.projectionMatrix
-            processor.pointSizeMode = configuration.pointSizeMode
-            processor.minimumPointSize = scaledMinPointSize
-            processor.maximumPointSize = scaledMaxPointSize
-            processor.pointSizeScale = scaledPointSizeScale
+        // Only the active mode's processors are encoded this frame, so only they
+        // need their (string-keyed) uniforms re-pushed. A mode switch always goes
+        // through another `update()` before the next `encode()`, so the newly
+        // active path is fully configured before it is first dispatched.
+        if configuration.renderMode == .nearestPoint {
+            // Nearest-mode processors share the projection / point-size uniforms.
+            for processor in nearestRasterProcessors {
+                processor.screenSize = screenSize
+                processor.viewMatrix = camera.viewMatrix
+                processor.projectionMatrix = camera.projectionMatrix
+                processor.pointSizeMode = configuration.pointSizeMode
+                processor.minimumPointSize = scaledMinPointSize
+                processor.maximumPointSize = scaledMaxPointSize
+                processor.pointSizeScale = scaledPointSizeScale
+            }
+            nearestResolveProcessor.invProjectionMatrix = invProjection
+            nearestResolveProcessor.enablePointRejection = configuration.enablePointRejection
+            nearestResolveProcessor.rejectionConeThreshold = configuration.rejectionConeThreshold
+            nearestResolveProcessor.depthTolerance = configuration.depthTolerance
+            nearestResolveProcessor.isOrthographic = isOrthographic
+        } else {
+            depthProcessor.screenSize = screenSize
+            depthProcessor.viewMatrix = camera.viewMatrix
+            depthProcessor.projectionMatrix = camera.projectionMatrix
+            depthProcessor.pointSizeMode = configuration.pointSizeMode
+            depthProcessor.minimumPointSize = scaledMinPointSize
+            depthProcessor.maximumPointSize = scaledMaxPointSize
+            depthProcessor.pointSizeScale = scaledPointSizeScale
+
+            colorProcessor.screenSize = screenSize
+            colorProcessor.viewMatrix = camera.viewMatrix
+            colorProcessor.projectionMatrix = camera.projectionMatrix
+            colorProcessor.pointSizeMode = configuration.pointSizeMode
+            colorProcessor.minimumPointSize = scaledMinPointSize
+            colorProcessor.maximumPointSize = scaledMaxPointSize
+            colorProcessor.pointSizeScale = scaledPointSizeScale
+            colorProcessor.depthTolerance = configuration.depthTolerance
+            colorProcessor.colorizeChunks = configuration.colorizeChunks
+            colorProcessor.colorizeOverdraw = configuration.colorizeOverdraw
+            colorProcessor.antialiasEdges = configuration.pointEdgeAntialiasing
+
+            // Per-point feature flags (identical on depth + color so occlusion agrees).
+            let motionBlurOn = configuration.motionBlur > 0
+            let coverage = (configuration.applyTint && configuration.tintAlphaIsCoverage) || motionBlurOn
+            depthProcessor.applyDisplacement = configuration.applyDisplacement
+            depthProcessor.applyTint = configuration.applyTint
+            depthProcessor.tintAlphaIsCoverage = configuration.tintAlphaIsCoverage
+            colorProcessor.applyDisplacement = configuration.applyDisplacement
+            colorProcessor.applyTint = configuration.applyTint
+            colorProcessor.tintAlphaIsCoverage = configuration.tintAlphaIsCoverage
+            colorProcessor.motionBlur = configuration.motionBlur
+            colorProcessor.motionBlurSamples = configuration.motionBlurSamples
+            colorProcessor.motionBlurMaxSpread = configuration.motionBlurMaxSpread
+
+            resolveProcessor.invProjectionMatrix = invProjection
+            resolveProcessor.enablePointRejection = configuration.enablePointRejection
+            resolveProcessor.rejectionConeThreshold = configuration.rejectionConeThreshold
+            resolveProcessor.depthTolerance = configuration.depthTolerance
+            resolveProcessor.isOrthographic = isOrthographic
+            resolveProcessor.coverageEnabled = coverage
+            resolveProcessor.edgeAntialias = configuration.pointEdgeAntialiasing
+
+            applySimdAggregationDefine()
         }
-        nearestResolveProcessor.invProjectionMatrix = invProjection
-        nearestResolveProcessor.enablePointRejection = configuration.enablePointRejection
-        nearestResolveProcessor.rejectionConeThreshold = configuration.rejectionConeThreshold
-        nearestResolveProcessor.depthTolerance = configuration.depthTolerance
-        nearestResolveProcessor.isOrthographic = isOrthographic
-
-        applySimdAggregationDefine()
 
         // Previous-frame view-projection for motion-blur velocity, keyed per
         // camera so stereo stays correct (each eye its own prev state).
@@ -725,7 +828,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
 
         // Configure the nearest processors for this camera (subset of update()).
         let screenSize = SIMD2<UInt32>(UInt32(width), UInt32(height))
-        for processor in [nearestWinner64Processor, nearestDepthProcessor, nearestIndexProcessor] as [NearestRasterProcessor] {
+        for processor in nearestRasterProcessors {
             processor.screenSize = screenSize
             processor.viewMatrix = camera.viewMatrix
             processor.projectionMatrix = camera.projectionMatrix
@@ -876,26 +979,27 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     }
 
     // Raster passes read the FRONT set (the last completed sweep). Displacement /
-    // tint / prev-displacement bind to the cloud's own buffers or a shared zeroed
-    // stand-in (the shaders gate reads on the feature flags, so a stand-in that is
-    // never read still satisfies Metal's "argument bound" requirement, and when a
-    // flag is on without a real buffer it reads zeros = no effect).
+    // tint / prev-displacement bind to the cloud's own buffers or a shared
+    // stand-in (see ``standIn(readable:forPoints:)``): the shaders gate reads on
+    // the feature flags, so with a flag off a tiny never-read dummy satisfies
+    // Metal's "argument bound" requirement, and with a flag on but no real buffer
+    // a full-size zeroed buffer reads as zeros = no effect.
     private func bindDepth(_ cloud: PointRasteriserPointCloud, pixelBuffer: MTLBuffer) {
-        let standIn = zeroStandIn(forPoints: cloud.totalPoints)
         depthProcessor.lodPositionsBuffer = cloud.frontLodPositionsBuffer
         depthProcessor.filesBuffer = cloud.filesBuffer
         depthProcessor.filesBufferOffset = cloud.filesBufferOffset
         depthProcessor.pixelBuffer = pixelBuffer
         depthProcessor.lodStatsBuffer = cloud.frontLodStatsBuffer
         depthProcessor.lodSourceIndicesBuffer = cloud.frontLodSourceIndicesBuffer
-        depthProcessor.displacementBuffer = cloud.displacementBuffer ?? standIn
-        depthProcessor.tintBuffer = cloud.tintBuffer ?? standIn
+        depthProcessor.displacementBuffer = cloud.displacementBuffer
+            ?? standIn(readable: configuration.applyDisplacement, forPoints: cloud.totalPoints)
+        depthProcessor.tintBuffer = cloud.tintBuffer
+            ?? standIn(readable: configuration.applyTint, forPoints: cloud.totalPoints)
         depthProcessor.indirectArgsBuffer = cloud.frontLodDispatchArgsBuffer
         depthProcessor.lodCapacity = capabilities.useIndirectDispatch ? 0 : cloud.lodCapacity
     }
 
     private func bindColor(_ cloud: PointRasteriserPointCloud, pixelBuffer: MTLBuffer) {
-        let standIn = zeroStandIn(forPoints: cloud.totalPoints)
         colorProcessor.lodPositionsBuffer = cloud.frontLodPositionsBuffer
         colorProcessor.lodColorsBuffer = cloud.frontLodColorsBuffer
         colorProcessor.filesBuffer = cloud.filesBuffer
@@ -903,14 +1007,41 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         colorProcessor.pixelBuffer = pixelBuffer
         colorProcessor.lodStatsBuffer = cloud.frontLodStatsBuffer
         colorProcessor.lodSourceIndicesBuffer = cloud.frontLodSourceIndicesBuffer
-        colorProcessor.displacementBuffer = cloud.displacementBuffer ?? standIn
-        colorProcessor.tintBuffer = cloud.tintBuffer ?? standIn
+        colorProcessor.displacementBuffer = cloud.displacementBuffer
+            ?? standIn(readable: configuration.applyDisplacement, forPoints: cloud.totalPoints)
+        colorProcessor.tintBuffer = cloud.tintBuffer
+            ?? standIn(readable: configuration.applyTint, forPoints: cloud.totalPoints)
         // Previous-frame displacement, keyed per eye (nil → stand in the current
-        // one, i.e. zero displacement velocity this frame).
-        let prev = currentCameraKey.flatMap { cloud.prevDisplacementBuffers[$0] } ?? cloud.displacementBuffer ?? standIn
+        // one, i.e. zero displacement velocity this frame). Only read when
+        // displacement is on (the shader gates it behind `applyDisplacement`).
+        let prev = currentCameraKey.flatMap { cloud.prevDisplacementBuffers[$0] }
+            ?? cloud.displacementBuffer
+            ?? standIn(readable: configuration.applyDisplacement, forPoints: cloud.totalPoints)
         colorProcessor.prevDisplacementBuffer = prev
         colorProcessor.indirectArgsBuffer = cloud.frontLodDispatchArgsBuffer
         colorProcessor.lodCapacity = capabilities.useIndirectDispatch ? 0 : cloud.lodCapacity
+    }
+
+    /// Stand-in for a per-point feature buffer the cloud doesn't provide.
+    /// `readable` says whether the corresponding feature flag is on, i.e. whether
+    /// the shader will actually dereference it: if so it needs a full-size zero
+    /// buffer, otherwise the tiny never-read ``dummyStandIn`` satisfies Metal's
+    /// "argument bound" requirement for free.
+    private func standIn(readable: Bool, forPoints points: Int) -> MTLBuffer? {
+        readable ? zeroStandIn(forPoints: points) : dummyStandIn
+    }
+
+    /// A single small buffer bound wherever the shader is guaranteed not to read
+    /// it (feature flag off). Allocated once, never grown.
+    private var dummyStandInBuffer: MTLBuffer?
+    private var dummyStandIn: MTLBuffer? {
+        if let buf = dummyStandInBuffer { return buf }
+        let length = 4096
+        guard let buf = context.device.makeBuffer(length: length, options: .storageModeShared) else { return nil }
+        buf.label = "\(label).DummyStandIn"
+        memset(buf.contents(), 0, length)
+        dummyStandInBuffer = buf
+        return buf
     }
 
     /// A shared zeroed buffer covering `points` (16 B/point — fits float3 and
@@ -967,14 +1098,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         if let idx = resourceCacheLRU.firstIndex(of: key) { resourceCacheLRU.remove(at: idx) }
         resourceCacheLRU.append(key)
 
-        pixelBuffer = resources.pixelBuffer
-        resolveColorTexture = resources.colorTexture
-        resolveColorTextureB = resources.colorTextureB
-        resolveDepthTexture = resources.depthTexture
-        resolveDepthTextureB = resources.depthTextureB
-        nearestWinnerBuffer = resources.nearestWinnerBuffer
-        nearestDepthBuffer = resources.nearestDepthBuffer
-        nearestIndexBuffer = resources.nearestIndexBuffer
+        self.resources = resources
         // Default published result is the resolve target; hole fill overrides it
         // per frame in `encode`.
         outputTexture = resources.colorTexture
@@ -1004,23 +1128,16 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         )!
         pixel.label = "\(label).Pixels[\(width)x\(height)]"
         let colorA = makeOutputTexture(width: width, height: height, label: "\(label).ColorA[\(width)x\(height)]")!
-        let colorB = makeOutputTexture(width: width, height: height, label: "\(label).ColorB[\(width)x\(height)]")!
         let depthA = makeDepthTexture(width: width, height: height, label: "\(label).DepthA[\(width)x\(height)]")!
-        let depthB = makeDepthTexture(width: width, height: height, label: "\(label).DepthB[\(width)x\(height)]")!
-        let nearestWinner = context.device.makeBuffer(length: pixelCount * MemoryLayout<UInt64>.stride, options: .storageModePrivate)!
-        nearestWinner.label = "\(label).NearestWinner[\(width)x\(height)]"
-        let nearestDepth = context.device.makeBuffer(length: pixelCount * MemoryLayout<UInt32>.stride, options: .storageModePrivate)!
-        nearestDepth.label = "\(label).NearestDepth[\(width)x\(height)]"
-        let nearestIndex = context.device.makeBuffer(length: pixelCount * MemoryLayout<UInt32>.stride, options: .storageModePrivate)!
-        nearestIndex.label = "\(label).NearestIndex[\(width)x\(height)]"
 
+        // The hole-fill B pair and the nearest-mode scratch buffers stay nil
+        // here — they are materialised on first use by the accessors above, so a
+        // cache entry only pays for what the current mode actually renders.
         let resources = CachedResources(
+            width: width, height: height,
             pixelBuffer: pixel,
-            colorTexture: colorA, colorTextureB: colorB,
-            depthTexture: depthA, depthTextureB: depthB,
-            nearestWinnerBuffer: nearestWinner,
-            nearestDepthBuffer: nearestDepth,
-            nearestIndexBuffer: nearestIndex
+            colorTexture: colorA,
+            depthTexture: depthA
         )
         resourceCache[key] = resources
         while resourceCacheLRU.count >= Self.resourceCacheCap {

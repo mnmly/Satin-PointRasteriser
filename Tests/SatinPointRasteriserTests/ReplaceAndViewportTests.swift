@@ -247,6 +247,40 @@ private final class ReplaceHarness {
     #expect(counts.red == 0, "a mid-sweep replace must never publish a stale or mixed (old red) front")
 }
 
+// Mode switch — `update()` only pushes the *active* mode's processor uniforms,
+// so a switch after several frames must still leave the newly active path fully
+// configured (screen size, camera, point size) before its first dispatch.
+@Test func switchingRenderModeAfterSeveralFramesStillRenders() {
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
+    gpuTestLock.lock(); defer { gpuTestLock.unlock() }
+    let h = ReplaceHarness(device: device)
+
+    let (rp, rc) = solidGrid(pointsPerAxis: 20, color: red)
+    let cloud = PointRasteriserPointCloud(context: h.context, packed: PackedPointCloudFixtures.pack(positions: rp, colors: rc))
+    h.rasteriser.addPointCloud(cloud)
+
+    // Several high-quality frames first — the nearest processors are never
+    // touched during these.
+    var last: RGBAImage?
+    for _ in 0 ..< 3 { last = h.render() }
+    guard let hq = last else { Issue.record("high-quality render failed"); return }
+    #expect(hq.coveredPixelCount > 0, "high-quality mode must render the cloud")
+
+    h.rasteriser.configuration.renderMode = .nearestPoint
+    guard let nearest = h.render() else { Issue.record("nearest render failed"); return }
+    #expect(nearest.dominantCounts().red > 0, "nearest mode must render the cloud right after the switch")
+    // A path that never received its point-size / screen-size uniforms would
+    // fall back to 1px splats, i.e. a small fraction of the covered area.
+    #expect(nearest.coveredPixelCount > hq.coveredPixelCount / 2,
+            "nearest coverage (\(nearest.coveredPixelCount)) collapsed vs high quality (\(hq.coveredPixelCount)) — uniforms did not reach the newly active path")
+
+    // …and back again.
+    h.rasteriser.configuration.renderMode = .highQualityAverage
+    guard let backToHQ = h.render() else { Issue.record("high-quality re-render failed"); return }
+    #expect(backToHQ.coveredPixelCount > hq.coveredPixelCount / 2,
+            "switching back must restore the high-quality path (\(backToHQ.coveredPixelCount) vs \(hq.coveredPixelCount))")
+}
+
 // GAP 1 — sub-region viewport composite: cloud confined to its half, other half untouched.
 @Test func drawViewportCompositesIntoSubRegionOnly() {
     guard let device = MTLCreateSystemDefaultDevice() else { return }

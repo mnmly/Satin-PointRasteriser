@@ -5,7 +5,7 @@ import Testing
 @Test func sharedTypeStridesMatchMetalExpectations() {
     #expect(PointRasteriserLayout.rasterBatchStride == 64)
     #expect(PointRasteriserLayout.rasterFileStride == 256)
-    #expect(PointRasteriserLayout.rasterPixelStride == 32)
+    #expect(PointRasteriserLayout.rasterPixelStride == 20) // 5 × uint, 4-B aligned
     #expect(PointRasteriserLayout.visibleBatchStride == 16)
     #expect(PointRasteriserLayout.dispatchArgsStride == 12)
     #expect(MemoryLayout<UInt64>.stride == 8)

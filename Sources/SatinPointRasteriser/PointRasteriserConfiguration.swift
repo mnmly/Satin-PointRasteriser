@@ -28,7 +28,9 @@ public enum PointSizeMode: Int32, CaseIterable, Hashable, Sendable {
 /// Runtime configuration for a ``PointRasteriser``. Values are pushed to the
 /// pass processors via the ``PointRasteriser``'s setter→needsUpdate path
 /// (mirrors Satin-ComputeRasteriser's `ComputeRasteriserConfiguration`).
-public struct PointRasteriserConfiguration: Sendable {
+/// Conforms to `Equatable` so the rasteriser can skip the uniform re-push when
+/// a caller re-assigns an unchanged configuration (a common per-frame pattern).
+public struct PointRasteriserConfiguration: Sendable, Equatable {
     /// Rasterization strategy; see ``RenderMode``.
     public var renderMode: RenderMode
     /// Reduce within each simdgroup before hitting device atomics in the depth
