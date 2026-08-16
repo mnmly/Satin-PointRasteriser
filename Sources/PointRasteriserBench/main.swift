@@ -14,25 +14,109 @@ guard let device = MTLCreateSystemDefaultDevice() else {
     print("No Metal device."); exit(1)
 }
 
-let renderWidth = 1024
-let renderHeight = 1024
-let warmupFrames = 3
-let timedFrames = 12
+// --- Environment overrides -------------------------------------------------
+// Every knob defaults to the historical hard-coded value, so a bare
+// `PointRasteriserBench` invocation measures exactly what it always has.
+//
+//   PR_BENCH_POINT_SIZE_SCALE  comma-separated sweep, default "1"
+//                              (shipping default is 5)
+//   PR_BENCH_MIN_POINT_SIZE    default 1
+//   PR_BENCH_MAX_POINT_SIZE    default = the cell's pointSizeScale
+//                              (so scale=1 → max=1 as before, scale=5 → the
+//                              shipping default max)
+//   PR_BENCH_POINT_SIZE_MODE   "screen" | "world", default "screen"
+//   PR_BENCH_RENDER_SCALE      comma-separated sweep, default "1"
+//   PR_BENCH_POINTS_PER_AXIS   fixture size, default 216 (≈10.08M points)
+//   PR_BENCH_WIDTH / _HEIGHT   default 1024
+//   PR_BENCH_WARMUP / _FRAMES  default 3 / 12
+//   PR_BENCH_VARIANTS          comma-separated exact variant names to run
+//   PR_BENCH_CAMERAS           comma-separated camera names to run
+//   PR_BENCH_MODES             "select,skip" (default both)
+//   PR_BENCH_STAT              "mean" (default), "median", "min", or "pNN"
+//   PR_BENCH_REPEATS           repeat the whole matrix N times, default 1
+//   PR_BENCH_TRACE=1           print every timed per-frame GPU ms
+//   PR_BENCH_ENCODES_PER_CB    encode N identical frames into one command
+//                              buffer and report cbTime/N, default 1. Values
+//                              >1 keep the GPU saturated so its clocks stay in
+//                              a steady state — per-frame commit+wait leaves
+//                              the GPU idle between frames and the resulting
+//                              DVFS oscillation swamps small kernel deltas.
+//                              Only valid with MODES=skip (a jittered camera
+//                              would race the single-slot uniform buffer).
+//   PR_BENCH_OVERDRAW_DISTANCE camera Z for the "Overdraw" view, default 40.
+//                              Large values collapse the whole cloud onto a
+//                              handful of pixels — the degenerate case the SIMD
+//                              aggregation fast path is designed for.
+//   PR_BENCH_AB=1              interleave the selected variants frame-by-frame
+//                              on live rasterisers (order rotated per frame)
+//                              instead of running each variant to completion in
+//                              turn. Pairs the variants against the same
+//                              external GPU load (WindowServer, other apps),
+//                              which otherwise dominates run-to-run deltas.
+
+func envString(_ key: String) -> String? {
+    guard let raw = ProcessInfo.processInfo.environment[key] else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespaces)
+    return trimmed.isEmpty ? nil : trimmed
+}
+
+func envList(_ key: String) -> [String]? {
+    envString(key)?.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+}
+
+func envInt(_ key: String, _ fallback: Int) -> Int {
+    guard let s = envString(key), let v = Int(s) else { return fallback }
+    return v
+}
+
+func envFloat(_ key: String, _ fallback: Float?) -> Float? {
+    guard let s = envString(key), let v = Float(s) else { return fallback }
+    return v
+}
+
+func envFloatList(_ key: String, _ fallback: [Float]) -> [Float] {
+    guard let items = envList(key) else { return fallback }
+    let parsed = items.compactMap { Float($0) }
+    return parsed.isEmpty ? fallback : parsed
+}
+
+let renderWidth = envInt("PR_BENCH_WIDTH", 1024)
+let renderHeight = envInt("PR_BENCH_HEIGHT", 1024)
+let warmupFrames = envInt("PR_BENCH_WARMUP", 3)
+let timedFrames = envInt("PR_BENCH_FRAMES", 12)
+let pointsPerAxis = envInt("PR_BENCH_POINTS_PER_AXIS", 216)
+let pointSizeScales = envFloatList("PR_BENCH_POINT_SIZE_SCALE", [1])
+let renderScales = envFloatList("PR_BENCH_RENDER_SCALE", [1])
+let minimumPointSizeOverride = envFloat("PR_BENCH_MIN_POINT_SIZE", nil)
+let maximumPointSizeOverride = envFloat("PR_BENCH_MAX_POINT_SIZE", nil)
+let pointSizeModeName = (envString("PR_BENCH_POINT_SIZE_MODE") ?? "screen").lowercased()
+let pointSizeMode: PointSizeMode = pointSizeModeName.hasPrefix("world") ? .worldSpace : .screenSpace
+let variantFilter = envList("PR_BENCH_VARIANTS")
+let cameraFilter = envList("PR_BENCH_CAMERAS")
+let modeFilter = envList("PR_BENCH_MODES") ?? ["select", "skip"]
+// "mean" (default), "median", "min", or "pNN" (e.g. "p10") — `min`/`pNN` reject
+// the GPU clock-ramp / contention tail that dominates whole-command-buffer noise.
+let statName = (envString("PR_BENCH_STAT") ?? "mean").lowercased()
+let matrixRepeats = max(1, envInt("PR_BENCH_REPEATS", 1))
+let traceFrames = envString("PR_BENCH_TRACE") == "1"
+let encodesPerCB = max(1, envInt("PR_BENCH_ENCODES_PER_CB", 1))
+let abInterleave = envString("PR_BENCH_AB") == "1"
+let overdrawDistance = envFloat("PR_BENCH_OVERDRAW_DISTANCE", 40) ?? 40
 
 let caps = RasteriserCapabilities(device: device)
 print("Device: \(caps.gpuFamilyDescription), supportsApple9=\(caps.supportsApple9), use64BitAtomics=\(caps.use64BitAtomics)")
 
-// ~10.1M points (216³). Shuffle disabled for a deterministic build.
-print("Building fixture (216³ ≈ 10.08M points)…")
+// ~10.1M points (216³ by default). Shuffle disabled for a deterministic build.
+print("Building fixture (\(pointsPerAxis)³ ≈ \(String(format: "%.2f", pow(Double(pointsPerAxis), 3) / 1e6))M points)…")
 let buildStart = Date()
-let packed = PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 216)
+let packed = PackedPointCloudFixtures.cubeGrid(pointsPerAxis: pointsPerAxis)
 print("  built \(packed.pointCount) points in \(String(format: "%.1f", Date().timeIntervalSince(buildStart)))s")
 
 struct CameraSetup { let name: String; let apply: (PerspectiveCamera) -> Void }
 let cameras: [CameraSetup] = [
     CameraSetup(name: "Framed") { c in c.position = [1.5, 1.2, 2.2]; c.lookAt(target: .zero) },
     // View 5: camera far back so the cloud projects into a tiny, extreme-overdraw region.
-    CameraSetup(name: "Overdraw") { c in c.position = [0, 0, 40]; c.lookAt(target: .zero) },
+    CameraSetup(name: "Overdraw") { c in c.position = [0, 0, overdrawDistance]; c.lookAt(target: .zero) },
 ]
 
 struct Variant {
@@ -76,79 +160,202 @@ func percentile(_ values: [Double], _ p: Double) -> Double {
 // the full-sweep LODSelect skip key never matches → LODSelect runs every frame
 // (the pre-skip behavior). The rendered workload is otherwise identical, so the
 // static ("skip") vs jittered ("select") delta isolates the LODSelect cost.
-func benchmark(variant: Variant, camera cameraSetup: CameraSetup, forceReselect: Bool) -> [Double] {
+struct Cell {
+    let pointSizeScale: Float
+    let renderScale: Float
+    var minimumPointSize: Float { minimumPointSizeOverride ?? 1 }
+    var maximumPointSize: Float { maximumPointSizeOverride ?? pointSizeScale }
+    var label: String {
+        String(format: "pointSizeScale=%g min=%g max=%g mode=%@ renderScale=%g",
+               pointSizeScale, minimumPointSize, maximumPointSize,
+               pointSizeMode == .worldSpace ? "world" : "screen", renderScale)
+    }
+}
+
+/// One fully configured, live rasteriser + cloud + camera for a single
+/// (variant, camera, cell) combination, so several can be held at once and
+/// driven frame-by-frame in an interleaved A/B.
+struct Rig {
+    let name: String
+    let context: Context
+    let rasteriser: PointRasteriser
+    let camera: PerspectiveCamera
+    let basePosition: SIMD3<Float>
+    let viewport: simd_float4
+}
+
+func makeRig(variant: Variant, camera cameraSetup: CameraSetup, cell: Cell) -> Rig {
     let context = Context(device: device, sampleCount: 1, colorPixelFormat: .rgba8Unorm, depthPixelFormat: .depth32Float)
     let rasteriser = PointRasteriser(context: context, use64BitAtomics: variant.use64)
     rasteriser.setup()
     var config = PointRasteriserConfiguration()
     config.enableCLOD = false
-    config.pointSizeMode = .screenSpace
-    config.minimumPointSize = 1
-    config.maximumPointSize = 1
-    config.pointSizeScale = 1
+    config.pointSizeMode = pointSizeMode
+    config.minimumPointSize = cell.minimumPointSize
+    config.maximumPointSize = cell.maximumPointSize
+    config.pointSizeScale = cell.pointSizeScale
     config.holeFillIterations = 0
     variant.configure(&config)
     rasteriser.configuration = config
 
     let cloud = PointRasteriserPointCloud(context: context, packed: packed)
     rasteriser.addPointCloud(cloud)
+    rasteriser.renderScale = cell.renderScale
     rasteriser.resize(size: (Float(renderWidth), Float(renderHeight)), scaleFactor: 1)
 
     let camera = PerspectiveCamera(context: context, position: [0, 0, 2.4], near: 0.01, far: 200, fov: 45)
     camera.aspect = Float(renderWidth) / Float(renderHeight)
     cameraSetup.apply(camera)
-    let basePosition = camera.position
-    let viewport = simd_float4(0, 0, Float(renderWidth), Float(renderHeight))
+    return Rig(name: variant.name, context: context, rasteriser: rasteriser, camera: camera,
+               basePosition: camera.position,
+               viewport: simd_float4(0, 0, Float(renderWidth), Float(renderHeight)))
+}
 
+/// Render one frame on `rig`; returns its GPU ms (already divided by `encodesPerCB`).
+func step(_ rig: Rig, frame: Int, forceReselect: Bool) -> Double? {
+    if forceReselect {
+        rig.camera.position = rig.basePosition + SIMD3<Float>(Float(frame) * 1e-5, 0, 0)
+        rig.camera.lookAt(target: .zero)
+    }
+    guard let cb = rig.context.commandQueue.makeCommandBuffer() else { return nil }
+    rig.rasteriser.update(renderContext: rig.context, camera: rig.camera, viewport: rig.viewport, index: 0)
+    for _ in 0 ..< encodesPerCB { rig.rasteriser.encode(cb) }
+    cb.commit()
+    cb.waitUntilCompleted()
+    return (cb.gpuEndTime - cb.gpuStartTime) * 1000.0 / Double(encodesPerCB)
+}
+
+func trace(_ name: String, _ cam: CameraSetup, _ forceReselect: Bool, _ times: [Double]) {
+    guard traceFrames else { return }
+    let list = times.map { String(format: "%.2f", $0) }.joined(separator: " ")
+    print("// trace \(name) / \(cam.name) / \(forceReselect ? "select" : "skip"): \(list)")
+}
+
+// Each rig owns a ~1.4 GB point cloud + raster buffers. Without an explicit
+// pool the autoreleased Metal objects pile up across a multi-cell run until the
+// machine swaps, which inflates and destabilises every later timing.
+func benchmark(variant: Variant, camera cameraSetup: CameraSetup, cell: Cell, forceReselect: Bool) -> [Double] {
     var times: [Double] = []
-    for frame in 0 ..< (warmupFrames + timedFrames) {
-        if forceReselect {
-            camera.position = basePosition + SIMD3<Float>(Float(frame) * 1e-5, 0, 0)
-            camera.lookAt(target: .zero)
-        }
-        guard let cb = context.commandQueue.makeCommandBuffer() else { continue }
-        rasteriser.update(renderContext: context, camera: camera, viewport: viewport, index: 0)
-        rasteriser.encode(cb)
-        cb.commit()
-        cb.waitUntilCompleted()
-        if frame >= warmupFrames {
-            times.append((cb.gpuEndTime - cb.gpuStartTime) * 1000.0)
+    autoreleasepool {
+        let rig = makeRig(variant: variant, camera: cameraSetup, cell: cell)
+        for frame in 0 ..< (warmupFrames + timedFrames) {
+            autoreleasepool {
+                guard let ms = step(rig, frame: frame, forceReselect: forceReselect) else { return }
+                if frame >= warmupFrames { times.append(ms) }
+            }
         }
     }
+    trace(variant.name, cameraSetup, forceReselect, times)
     return times
 }
 
-// Header. Each camera reports two columns: "select" (LODSelect every frame, the
-// pre-skip behavior) and "skip" (static-scene, LODSelect reused) — mean ms.
-print("\n## PointRasteriser benchmark — \(caps.gpuFamilyDescription), \(renderWidth)×\(renderHeight), \(packed.pointCount) pts, \(timedFrames) timed frames\n")
-var header = "| Variant |"
-var sep = "|---|"
-for cam in cameras { header += " \(cam.name): select → skip ms |"; sep += "---|" }
-print(header)
-print(sep)
-
-func meanMs(_ variant: Variant, _ cam: CameraSetup, forceReselect: Bool) -> Double {
-    let t = benchmark(variant: variant, camera: cam, forceReselect: forceReselect)
-    return t.reduce(0, +) / Double(max(t.count, 1))
+/// Drive every variant frame-by-frame on live rigs, rotating the order each
+/// frame, so all variants sample the same external GPU load.
+func benchmarkInterleaved(_ vars: [Variant], camera cameraSetup: CameraSetup, cell: Cell, forceReselect: Bool) -> [String: [Double]] {
+    var times: [String: [Double]] = [:]
+    autoreleasepool {
+        let rigs = vars.map { makeRig(variant: $0, camera: cameraSetup, cell: cell) }
+        for frame in 0 ..< (warmupFrames + timedFrames) {
+            for slot in 0 ..< rigs.count {
+                autoreleasepool {
+                    let rig = rigs[(slot + frame) % rigs.count]
+                    guard let ms = step(rig, frame: frame, forceReselect: forceReselect) else { return }
+                    if frame >= warmupFrames { times[rig.name, default: []].append(ms) }
+                }
+            }
+        }
+    }
+    for v in vars { trace(v.name, cameraSetup, forceReselect, times[v.name] ?? []) }
+    return times
 }
 
-for variant in variants {
-    if variant.use64 == true, !caps.supportsApple9 {
-        var row = "| \(variant.name) |"
-        for _ in cameras { row += " n/a |" }
-        print(row)
-        continue
+func summarize(_ t: [Double]) -> Double {
+    guard !t.isEmpty else { return 0 }
+    switch statName {
+    case "median": return percentile(t, 0.5)
+    case "min": return percentile(t, 0)
+    case let s where s.hasPrefix("p"): return percentile(t, (Double(s.dropFirst()) ?? 50) / 100)
+    default: return t.reduce(0, +) / Double(t.count)
     }
-    var row = "| \(variant.name) |"
-    for cam in cameras {
-        let sel = meanMs(variant, cam, forceReselect: true)
-        let skip = meanMs(variant, cam, forceReselect: false)
-        let pct = sel > 0 ? (sel - skip) / sel * 100 : 0
-        row += String(format: " %.2f → %.2f (−%.0f%%) |", sel, skip, pct)
-    }
-    print(row)
 }
-print("")
+
+var interleavedCache: [String: [String: [Double]]] = [:]
+var passIndex = 0
+
+@MainActor
+func statMs(_ variant: Variant, _ cam: CameraSetup, _ cell: Cell, forceReselect: Bool) -> Double {
+    if abInterleave {
+        let key = "\(passIndex)|\(cell.label)|\(cam.name)|\(forceReselect)"
+        if interleavedCache[key] == nil {
+            interleavedCache[key] = benchmarkInterleaved(runnableVariants, camera: cam, cell: cell, forceReselect: forceReselect)
+        }
+        return summarize(interleavedCache[key]?[variant.name] ?? [])
+    }
+    return summarize(benchmark(variant: variant, camera: cam, cell: cell, forceReselect: forceReselect))
+}
+
+// A filter list also *orders* the run (so an A/B can be repeated in both
+// orders to cancel GPU clock-ramp bias); an absent filter keeps declaration order.
+let activeVariants: [Variant] = variantFilter.map { names in
+    names.compactMap { name in variants.first { $0.name == name } }
+} ?? variants
+let activeCameras: [CameraSetup] = cameraFilter.map { names in
+    names.compactMap { name in cameras.first { $0.name == name } }
+} ?? cameras
+// Variants the device can actually run (the interleaved A/B builds a live
+// rig per entry, so unsupported ones must be dropped up front).
+let runnableVariants = activeVariants.filter { !($0.use64 == true && !caps.supportsApple9) }
+let runSelect = modeFilter.contains("select")
+let runSkip = modeFilter.contains("skip")
+
+for repeatIndex in 0 ..< matrixRepeats {
+    passIndex = repeatIndex
+    for renderScale in renderScales {
+        for pointSizeScale in pointSizeScales {
+            let cell = Cell(pointSizeScale: pointSizeScale, renderScale: renderScale)
+            // Header. Each camera reports two columns: "select" (LODSelect every
+            // frame, the pre-skip behavior) and "skip" (static-scene, LODSelect
+            // reused) — mean (or median) ms.
+            var title = "\n## PointRasteriser benchmark — \(caps.gpuFamilyDescription), \(renderWidth)×\(renderHeight)"
+            title += ", \(packed.pointCount) pts, \(timedFrames) timed frames"
+            title += ", \(cell.label), \(statName)"
+            if matrixRepeats > 1 { title += ", pass \(repeatIndex + 1)/\(matrixRepeats)" }
+            print(title + "\n")
+            var header = "| Variant |"
+            var sep = "|---|"
+            for cam in activeCameras {
+                header += " \(cam.name): "
+                if runSelect && runSkip { header += "select → skip ms |" }
+                else { header += (runSelect ? "select ms |" : "skip ms |") }
+                sep += "---|"
+            }
+            print(header)
+            print(sep)
+
+            for variant in activeVariants {
+                if variant.use64 == true, !caps.supportsApple9 {
+                    var row = "| \(variant.name) |"
+                    for _ in activeCameras { row += " n/a |" }
+                    print(row)
+                    continue
+                }
+                var row = "| \(variant.name) |"
+                for cam in activeCameras {
+                    let sel = runSelect ? statMs(variant, cam, cell, forceReselect: true) : 0
+                    let skip = runSkip ? statMs(variant, cam, cell, forceReselect: false) : 0
+                    if runSelect && runSkip {
+                        let pct = sel > 0 ? (sel - skip) / sel * 100 : 0
+                        row += String(format: " %.2f → %.2f (−%.0f%%) |", sel, skip, pct)
+                    } else {
+                        row += String(format: " %.2f |", runSelect ? sel : skip)
+                    }
+                }
+                print(row)
+            }
+            print("")
+        }
+    }
+}
 #else
 print("PointRasteriserBench is only available on macOS.")
 #endif
