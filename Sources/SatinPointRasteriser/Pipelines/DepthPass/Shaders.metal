@@ -11,6 +11,11 @@
 
 // ⚠️ No inline `//` comments INSIDE this struct — Satin's uniform parser drops
 // the field after a comment (set() silently no-ops). Document fields above it.
+//
+// `tintOcclusionThreshold` (coverage mode only): a point stops writing depth —
+// i.e. stops occluding — once its tint alpha (circle of confusion) reaches this.
+// Below it the point is opaque enough to settle the nearest-surface depth the
+// colour pass then depth-tests its OIT accumulation against.
 struct DepthPassUniforms {
     int2 screenSize;
     float4x4 viewMatrix;
@@ -22,6 +27,7 @@ struct DepthPassUniforms {
     int applyDisplacement;
     int applyTint;
     int tintAlphaIsCoverage;
+    float tintOcclusionThreshold;
 };
 
 kernel void depthPassUpdate(
@@ -98,9 +104,15 @@ kernel void depthPassUpdate(
         point += displacements[pointIndex];
         if (any(isnan(point))) { return; } // NaN displacement = drop the point
     }
-    // Translucent defocus: the discard-sentinel point must not occlude, so skip
-    // its depth write (all other points still write depth as the nearest surface).
-    if (coverageMode && tints[pointIndex].a < 0.0) { return; }
+    // Translucent defocus: a point writes depth only while it is opaque enough to
+    // occlude. The discard sentinel (a < 0) never does, and neither does anything
+    // at/above the occlusion threshold (heavily defocused). Everything else
+    // settles the nearest-surface depth the colour pass tests OIT against, so
+    // opaque points still hide what is behind them.
+    if (coverageMode) {
+        const float tintAlpha = tints[pointIndex].a;
+        if (tintAlpha < 0.0 || tintAlpha >= uniforms.tintOcclusionThreshold) { return; }
+    }
 
     int2 pixelCoord; uint depth; float ndcZ;
     if (!projectLODPoint(point, file, uniforms.screenSize, pixelCoord, depth, ndcZ)) { return; }

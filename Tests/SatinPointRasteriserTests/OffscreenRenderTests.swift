@@ -978,6 +978,78 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     #expect(partial > 0, "no strictly-translucent OIT pixel (all covered pixels fully opaque/transparent)")
 }
 
+/// Coverage-mode OIT must still be occluded by opaque points: a red plane in
+/// front of a green one hides it while its tint alpha is below
+/// ``TintPass/occlusionThreshold``, and stops hiding it above.
+@Test func coverageModeOITIsOccludedByOpaquePoints() {
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
+    gpuTestLock.lock(); defer { gpuTestLock.unlock() }
+
+    // Two parallel planes facing a +z camera: red in front, green behind. The
+    // front plane is nearer, so it projects strictly larger — every pixel of the
+    // green plane is also covered by the red one.
+    var positions: [SIMD3<Float>] = []
+    var colors: [SIMD4<Float>] = []
+    let n = 64
+    for (z, color) in [(Float(0.35), SIMD4<Float>(1, 0, 0, 1)), (Float(-0.35), SIMD4<Float>(0, 1, 0, 1))] {
+        for iy in 0 ..< n {
+            for ix in 0 ..< n {
+                let fx = Float(ix) / Float(n - 1) - 0.5
+                let fy = Float(iy) / Float(n - 1) - 0.5
+                positions.append(SIMD3<Float>(fx * 0.8, fy * 0.8, z))
+                colors.append(color)
+            }
+        }
+    }
+    let packed = PointCloudPacker.pack(positions: positions, colors: colors)
+
+    /// Render with a coverage-mode tint that gives the *front* (red) plane
+    /// `frontAlpha` and the back (green) plane 0. Returns the mean green and red
+    /// over a central block that both planes project onto.
+    func run(frontAlpha: Float, threshold: Float) -> (green: Double, red: Double)? {
+        let url = writeKernel("""
+        kernel void computeTint(uint id [[thread_position_in_grid]], SCR_TINT_KERNEL_BUFFERS) {
+            RasterBatch batch; uint pointIndex; uint localOffset;
+            if (!scr_resolveTintThread(id, _scrInfo, batches, batch, pointIndex, localOffset)) return;
+            const float4 c = scr_decodeColorAt(pointIndex, colors);
+            tints[pointIndex] = float4(0.0, 0.0, 0.0, c.r > 0.5 ? \(frontAlpha) : 0.0);
+        }
+        """, "tint-occlusion")
+        let s = RenderSession(device: device, packed: packed, width: 256, height: 256)
+        s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
+        s.rasteriser.configuration.enablePointRejection = false
+        s.rasteriser.configuration.enableLODDither = false
+        let tint = TintPass(rasteriser: s.rasteriser, kernelURL: url, live: false)
+        tint.alphaIsCoverage = true
+        tint.occlusionThreshold = threshold
+        guard let r = s.frame(camera: camera(s.context, width: 256, height: 256, position: [0, 0, 2.4]),
+                              preEncode: { tint.encode(commandBuffer: $0) }) else { return nil }
+        #expect(s.rasteriser.tintOcclusionThreshold == threshold, "occlusionThreshold should carry with the tint slot claim")
+        var g = 0.0, red = 0.0, count = 0.0
+        for y in 98 ..< 158 { for x in 98 ..< 158 where r.alpha(x, y) > 0 {
+            let (pr, pg, _) = r.rgb(x, y); red += Double(pr); g += Double(pg); count += 1
+        }}
+        guard count > 1000 else { Issue.record("central block barely covered (\(count))"); return nil }
+        return (g / count, red / count)
+    }
+
+    // Opaque front (alpha 0 < 0.5): it writes depth and the OIT accumulation is
+    // depth-tested down to the front surface → red only, no green bleed-through.
+    guard let opaque = run(frontAlpha: 0.0, threshold: 0.5) else { return }
+    #expect(opaque.red > 150, "front plane should dominate when opaque (red=\(opaque.red))")
+    #expect(opaque.green < 40, "opaque front plane must occlude the plane behind it (green=\(opaque.green))")
+
+    // Defocused front (alpha 0.9 >= 0.5): it stops writing depth, so the green
+    // plane settles the depth and both accumulate → green comes through.
+    guard let translucent = run(frontAlpha: 0.9, threshold: 0.5) else { return }
+    #expect(translucent.green > opaque.green + 60,
+            "above the threshold the front plane must stop occluding (green \(opaque.green) → \(translucent.green))")
+
+    // Same alpha, threshold raised above it → occluding again.
+    guard let raised = run(frontAlpha: 0.9, threshold: 1.0) else { return }
+    #expect(raised.green < 40, "raising the threshold past the tint alpha must restore occlusion (green=\(raised.green))")
+}
+
 // MARK: - Slice 8a: slot-pool residency
 
 private func dataFrom<T>(_ arr: [T]) -> Data { arr.withUnsafeBytes { Data($0) } }

@@ -5,8 +5,15 @@
 // ported from Satin-ComputeRasteriser: displacement (add + NaN cull), tint
 // (mix / discard sentinel / translucent-defocus coverage), and motion blur
 // (sweep sub-splats along screen-space velocity). Translucent defocus and motion
-// blur route through weighted-blended OIT (Σcolor·α, Σα, no depth test); the
-// plain path is the depth-tested integer color sum.
+// blur route through weighted-blended OIT (Σcolor·α, Σα); the plain path is the
+// depth-tested integer color sum.
+//
+// OIT accumulation is depth-tested only in coverage mode, and leniently: a cell
+// with no settled depth (covered solely by non-occluding translucent points)
+// still accumulates. That keeps opacity occluding — otherwise every surface
+// along the ray averages together and the render is an x-ray — while heavily
+// defocused points, which skipped the depth write, stay see-through. Pure
+// motion-blur accumulation is untested, as before.
 //
 // PR_SIMD_AGGREGATION reduces the center pixel within the simdgroup only on the
 // plain, feature-free path (order-independent integer add → identical buffer).
@@ -14,6 +21,11 @@
 
 // ⚠️ No inline `//` comments INSIDE this struct — Satin's uniform parser drops
 // the field after a comment (set() silently no-ops). Document fields above it.
+//
+// `tintOcclusionThreshold` mirrors the depth pass's uniform (a tint alpha at/above
+// it stops writing depth). The colour pass does not read it directly — it is here
+// so both passes share one uniform name/value — but the depth buffer it produces
+// is exactly what the coverage-mode OIT depth test below reads.
 struct ColorPassUniforms {
     int2 screenSize;
     float4x4 viewMatrix;
@@ -28,6 +40,7 @@ struct ColorPassUniforms {
     int applyDisplacement;
     int applyTint;
     int tintAlphaIsCoverage;
+    float tintOcclusionThreshold;
     float motionBlur;
     int motionBlurSamples;
     float motionBlurMaxSpread;
@@ -215,11 +228,23 @@ kernel void colorPassUpdate(
             for (int tx = x0; tx <= x1; tx++) {
                 const uint pixelIndex = rowBase + uint(tx);
 
-                // Opaque accumulation (incl. edge-AA) is depth-tested; OIT is not.
+                // Opaque accumulation (incl. edge-AA) is depth-tested against the
+                // settled nearest-surface depth: no depth = nothing to draw.
+                //
+                // Coverage-mode OIT is depth-tested too, but leniently: only points
+                // that were opaque enough to occlude wrote depth (see the depth
+                // pass), so `cd == 0` means "covered only by translucent points"
+                // and must still accumulate. Without this test the accumulation is
+                // an x-ray — every surface along the ray averages together even at
+                // tint alpha 0. Pure motion-blur OIT (coverageMode off) keeps its
+                // untested accumulation; when both are on, coverage mode wins.
                 if (!oit) {
                     const uint cd = pixels[pixelIndex].depth;
                     if (cd == 0u) { continue; }
                     if (ndcZ < uintToDepthReverseZ(cd) * (1.0 - uniforms.depthTolerance)) { continue; }
+                } else if (coverageMode) {
+                    const uint cd = pixels[pixelIndex].depth;
+                    if (cd != 0u && ndcZ < uintToDepthReverseZ(cd) * (1.0 - uniforms.depthTolerance)) { continue; }
                 }
 
                 if (aa) {

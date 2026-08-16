@@ -102,6 +102,29 @@ public final class TintPass {
         set { core.alphaIsCoverage = newValue }
     }
 
+    /// ``alphaIsCoverage`` only: the tint alpha at/above which a point **stops
+    /// occluding**.
+    ///
+    /// Translucency has to stay occlusion-aware or the render is an x-ray. In
+    /// coverage mode a point writes the nearest-surface depth buffer only while
+    /// `tints[i].a < occlusionThreshold`; the colour pass then depth-tests its OIT
+    /// accumulation against that buffer (leniently — a pixel with no settled depth,
+    /// i.e. covered only by non-occluding points, still accumulates).
+    ///
+    /// So: in-focus and mildly defocused points occlude what is behind them, and
+    /// heavily defocused ones neither occlude nor get culled in front of sharp
+    /// geometry. At the extreme, every alpha `0` collapses the accumulation to the
+    /// front surface — visually the same as coverage mode off. Lower the threshold
+    /// to let blur bleed through more geometry, raise it toward `1` to keep even
+    /// very defocused points opaque.
+    ///
+    /// Read at each ``encode(commandBuffer:cloud:)`` and carried with the slot
+    /// claim, exactly like ``alphaIsCoverage``.
+    public var occlusionThreshold: Float {
+        get { core.occlusionThreshold }
+        set { core.occlusionThreshold = newValue }
+    }
+
     public init(
         rasteriser: PointRasteriser,
         kernelURL: URL,

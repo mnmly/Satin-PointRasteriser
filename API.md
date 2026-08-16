@@ -480,7 +480,7 @@ holds it**. So:
   "encode once, keep drawing" still works.
 
 Read the resulting state with `PointRasteriser.isDisplacementActive` / `.isTintActive` /
-`.isTintAlphaCoverage`.
+`.isTintAlphaCoverage` / `.tintOcclusionThreshold`.
 
 > **Breaking (0.2.0):** this replaces the rasteriser-global
 > `configuration.applyDisplacement` / `applyTint` / `tintAlphaIsCoverage` flags, which any
@@ -615,11 +615,24 @@ tint.encode(commandBuffer: commandBuffer)   // claims the rasteriser's tint slot
 
 Set `tint.alphaIsCoverage = true` to opt into **translucent defocus** (weighted-blended
 OIT): the kernel writes a circle-of-confusion into `tints[i].a`, and the rasteriser then
-treats those points as translucent (skip depth write, accumulate coverage-weighted) instead
+treats those points as translucent (accumulate coverage-weighted `a = 1 − tint.a`) instead
 of a color mix. The mode travels with the slot claim, so the rasteriser always uses the
 **active** tint pass's `alphaIsCoverage` (readable as `PointRasteriser.isTintAlphaCoverage`) —
 see the [Depth of field recipe](#depth-of-field-recipe) below, which combines this with
 `DisplacementPass`.
+
+The accumulation stays **occlusion-aware**, gated by `tint.occlusionThreshold` (default
+`0.5`, also carried with the slot claim and readable as
+`PointRasteriser.tintOcclusionThreshold`). A point writes the nearest-surface depth buffer
+only while `tints[i].a < occlusionThreshold`; the color pass then depth-tests its OIT
+accumulation against that buffer, leniently — a pixel with *no* settled depth (covered only
+by non-occluding points) still accumulates. So in-focus and mildly defocused points occlude
+what is behind them, while heavily defocused points neither occlude nor get culled in front
+of sharp geometry. At `tint.a == 0` everywhere the accumulation collapses to the front
+surface, i.e. visually the same as coverage mode off. Lower the threshold to let blur bleed
+through more geometry, raise it toward `1` to keep even very defocused points solid.
+(Pure motion-blur accumulation, which also routes through OIT, is unaffected: it stays
+depth-test-free unless coverage mode is on too.)
 
 `TintPass` carries the same `isReady` / `lastError` build state as `DisplacementPass` (see
 [Pass build state](#pass-build-state-isready--lasterror)), reporting failures to the

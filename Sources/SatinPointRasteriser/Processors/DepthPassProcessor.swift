@@ -8,6 +8,9 @@ final class DepthPassProcessor: PointProjectionProcessor {
     var applyDisplacement: Bool = false { didSet { pushUniforms() } }
     var applyTint: Bool = false { didSet { pushUniforms() } }
     var tintAlphaIsCoverage: Bool = false { didSet { pushUniforms() } }
+    /// Coverage mode only: a point stops writing depth (stops occluding) once its
+    /// tint alpha reaches this. See ``TintPass/occlusionThreshold``.
+    var tintOcclusionThreshold: Float = 0.5 { didSet { pushUniforms() } }
 
     var lodPositionsBuffer: MTLBuffer? { didSet { set(lodPositionsBuffer, index: .Custom0) } }
     var filesBuffer: MTLBuffer? { didSet { set(filesBuffer, index: .Custom1) } }
@@ -41,6 +44,7 @@ final class DepthPassProcessor: PointProjectionProcessor {
         set("applyDisplacement", applyDisplacement ? 1 : 0)
         set("applyTint", applyTint ? 1 : 0)
         set("tintAlphaIsCoverage", tintAlphaIsCoverage ? 1 : 0)
+        set("tintOcclusionThreshold", tintOcclusionThreshold)
     }
 
     var isEncodeReady: Bool {

@@ -61,6 +61,9 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     /// ``TintPass/alphaIsCoverage`` of whichever pass holds ``tintSlot``,
     /// captured at claim time (the pass reads its own property each encode).
     private var tintSlotAlphaIsCoverage = false
+    /// ``TintPass/occlusionThreshold`` of whichever pass holds ``tintSlot``,
+    /// captured at claim time alongside ``tintSlotAlphaIsCoverage``.
+    private var tintSlotOcclusionThreshold: Float = 0.5
 
     /// Whether a ``DisplacementPass`` currently drives this rasteriser's clouds.
     /// The depth + color passes read each cloud's `displacementBuffer` exactly
@@ -71,16 +74,21 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     /// Whether the **active** tint pass is in translucent-defocus
     /// (weighted-blended OIT) mode; see ``TintPass/alphaIsCoverage``.
     public var isTintAlphaCoverage: Bool { tintSlot != nil && tintSlotAlphaIsCoverage }
+    /// Tint alpha at/above which a point stops occluding, from the **active** tint
+    /// pass; see ``TintPass/occlusionThreshold``. Only meaningful while
+    /// ``isTintAlphaCoverage``.
+    public var tintOcclusionThreshold: Float { tintSlot != nil ? tintSlotOcclusionThreshold : 0.5 }
 
     /// Take ownership of `kind`'s effect slot for `owner`, displacing whoever
     /// held it. Called by the pass from its `encode`.
-    func claimEffectSlot(_ kind: SketchPassKind, owner: ObjectIdentifier, alphaIsCoverage: Bool) {
+    func claimEffectSlot(_ kind: SketchPassKind, owner: ObjectIdentifier, alphaIsCoverage: Bool, occlusionThreshold: Float) {
         switch kind {
         case .displacement:
             displacementSlot = owner
         case .tint:
             tintSlot = owner
             tintSlotAlphaIsCoverage = alphaIsCoverage
+            tintSlotOcclusionThreshold = occlusionThreshold
         }
     }
 
@@ -96,6 +104,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
             guard tintSlot == owner else { return }
             tintSlot = nil
             tintSlotAlphaIsCoverage = false
+            tintSlotOcclusionThreshold = 0.5
         }
     }
 
@@ -668,9 +677,11 @@ public final class PointRasteriser: Object, @unchecked Sendable {
             depthProcessor.applyDisplacement = isDisplacementActive
             depthProcessor.applyTint = isTintActive
             depthProcessor.tintAlphaIsCoverage = isTintAlphaCoverage
+            depthProcessor.tintOcclusionThreshold = tintOcclusionThreshold
             colorProcessor.applyDisplacement = isDisplacementActive
             colorProcessor.applyTint = isTintActive
             colorProcessor.tintAlphaIsCoverage = isTintAlphaCoverage
+            colorProcessor.tintOcclusionThreshold = tintOcclusionThreshold
             colorProcessor.motionBlur = configuration.motionBlur
             colorProcessor.motionBlurSamples = configuration.motionBlurSamples
             colorProcessor.motionBlurMaxSpread = configuration.motionBlurMaxSpread

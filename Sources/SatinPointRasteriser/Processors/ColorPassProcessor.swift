@@ -11,6 +11,9 @@ final class ColorPassProcessor: PointProjectionProcessor {
     var applyDisplacement: Bool = false { didSet { pushUniforms() } }
     var applyTint: Bool = false { didSet { pushUniforms() } }
     var tintAlphaIsCoverage: Bool = false { didSet { pushUniforms() } }
+    /// Mirrors ``DepthPassProcessor/tintOcclusionThreshold`` so both passes agree
+    /// on which points occlude. See ``TintPass/occlusionThreshold``.
+    var tintOcclusionThreshold: Float = 0.5 { didSet { pushUniforms() } }
     var motionBlur: Float = 0.0 { didSet { pushUniforms() } }
     var motionBlurSamples: Int = 8 { didSet { pushUniforms() } }
     var motionBlurMaxSpread: Float = 64.0 { didSet { pushUniforms() } }
@@ -54,6 +57,7 @@ final class ColorPassProcessor: PointProjectionProcessor {
         set("applyDisplacement", applyDisplacement ? 1 : 0)
         set("applyTint", applyTint ? 1 : 0)
         set("tintAlphaIsCoverage", tintAlphaIsCoverage ? 1 : 0)
+        set("tintOcclusionThreshold", tintOcclusionThreshold)
         set("motionBlur", motionBlur)
         set("motionBlurSamples", motionBlurSamples)
         set("motionBlurMaxSpread", motionBlurMaxSpread)

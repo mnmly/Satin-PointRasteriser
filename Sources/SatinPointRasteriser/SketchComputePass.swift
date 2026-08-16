@@ -75,6 +75,9 @@ final class SketchComputePass {
     /// mode. Read at each `encode`, so a mid-session change takes effect on the
     /// next frame the pass encodes.
     var alphaIsCoverage: Bool = false
+    /// Tint + coverage mode only: the tint alpha at/above which a point stops
+    /// occluding. Read at each `encode` and carried with the slot claim.
+    var occlusionThreshold: Float = 0.5
 
     /// Why the most recent pipeline build failed, or `nil` if it succeeded.
     private(set) var lastError: PointRasteriserPassError?
@@ -145,7 +148,7 @@ final class SketchComputePass {
 
         // Claim the effect slot for *this* pass. Only a pass that actually
         // dispatched work turns its effect on.
-        rasteriser.claimEffectSlot(kind, owner: slotOwner, alphaIsCoverage: alphaIsCoverage)
+        rasteriser.claimEffectSlot(kind, owner: slotOwner, alphaIsCoverage: alphaIsCoverage, occlusionThreshold: occlusionThreshold)
 
         var infoData = InfoData(pointsPerBatch: UInt32(target.pointsPerBatch), batchCount: UInt32(target.batchCount), totalPoints: UInt32(target.totalPoints))
 
