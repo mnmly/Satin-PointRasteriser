@@ -20,11 +20,15 @@ guard let device = MTLCreateSystemDefaultDevice() else {
 //
 //   PR_BENCH_POINT_SIZE_SCALE  comma-separated sweep, default "1"
 //                              (shipping default is 5)
-//   PR_BENCH_MIN_POINT_SIZE    default 1
-//   PR_BENCH_MAX_POINT_SIZE    default = the cell's pointSizeScale
-//                              (so scale=1 → max=1 as before, scale=5 → the
-//                              shipping default max)
-//   PR_BENCH_POINT_SIZE_MODE   "screen" | "world", default "screen"
+//   PR_BENCH_MIN_POINT_SIZE    world mode only; default 1
+//   PR_BENCH_MAX_POINT_SIZE    world mode only; default = the cell's
+//                              pointSizeScale (so scale=1 → max=1 as before,
+//                              scale=5 → the shipping default max)
+//   PR_BENCH_POINT_SIZE_MODE   "screen" | "world", default "screen". In screen
+//                              mode PR_BENCH_POINT_SIZE_SCALE is the on-screen
+//                              px diameter and the min/max band is ignored (see
+//                              PointSizing); in world mode it is a scene-unit
+//                              sphere radius clamped to that band.
 //   PR_BENCH_RENDER_SCALE      comma-separated sweep, default "1"
 //   PR_BENCH_POINTS_PER_AXIS   fixture size, default 216 (≈10.08M points)
 //   PR_BENCH_WIDTH / _HEIGHT   default 1024
@@ -90,7 +94,7 @@ let renderScales = envFloatList("PR_BENCH_RENDER_SCALE", [1])
 let minimumPointSizeOverride = envFloat("PR_BENCH_MIN_POINT_SIZE", nil)
 let maximumPointSizeOverride = envFloat("PR_BENCH_MAX_POINT_SIZE", nil)
 let pointSizeModeName = (envString("PR_BENCH_POINT_SIZE_MODE") ?? "screen").lowercased()
-let pointSizeMode: PointSizeMode = pointSizeModeName.hasPrefix("world") ? .worldSpace : .screenSpace
+let usesWorldSpacePointSize = pointSizeModeName.hasPrefix("world")
 let variantFilter = envList("PR_BENCH_VARIANTS")
 let cameraFilter = envList("PR_BENCH_CAMERAS")
 let modeFilter = envList("PR_BENCH_MODES") ?? ["select", "skip"]
@@ -109,7 +113,7 @@ print("Device: \(caps.gpuFamilyDescription), supportsApple9=\(caps.supportsApple
 // ~10.1M points (216³ by default). Shuffle disabled for a deterministic build.
 print("Building fixture (\(pointsPerAxis)³ ≈ \(String(format: "%.2f", pow(Double(pointsPerAxis), 3) / 1e6))M points)…")
 let buildStart = Date()
-let packed = PackedPointCloudFixtures.cubeGrid(pointsPerAxis: pointsPerAxis)
+let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: pointsPerAxis)
 print("  built \(packed.pointCount) points in \(String(format: "%.1f", Date().timeIntervalSince(buildStart)))s")
 
 struct CameraSetup { let name: String; let apply: (PerspectiveCamera) -> Void }
@@ -165,10 +169,19 @@ struct Cell {
     let renderScale: Float
     var minimumPointSize: Float { minimumPointSizeOverride ?? 1 }
     var maximumPointSize: Float { maximumPointSizeOverride ?? pointSizeScale }
+    /// The cell's sizing as the rasteriser's single point-size knob. Screen mode
+    /// has no pixel band by construction, so the min/max overrides only reach the
+    /// world-space case.
+    var pointSizing: PointSizing {
+        usesWorldSpacePointSize
+            ? .worldSpace(radius: pointSizeScale, minimumPixels: minimumPointSize, maximumPixels: maximumPointSize)
+            : .screenSpace(pixels: pointSizeScale)
+    }
     var label: String {
-        String(format: "pointSizeScale=%g min=%g max=%g mode=%@ renderScale=%g",
-               pointSizeScale, minimumPointSize, maximumPointSize,
-               pointSizeMode == .worldSpace ? "world" : "screen", renderScale)
+        usesWorldSpacePointSize
+            ? String(format: "pointSizeRadius=%g min=%g max=%g mode=world renderScale=%g",
+                     pointSizeScale, minimumPointSize, maximumPointSize, renderScale)
+            : String(format: "pointSizePixels=%g mode=screen renderScale=%g", pointSizeScale, renderScale)
     }
 }
 
@@ -190,10 +203,7 @@ func makeRig(variant: Variant, camera cameraSetup: CameraSetup, cell: Cell) -> R
     rasteriser.setup()
     var config = PointRasteriserConfiguration()
     config.enableCLOD = false
-    config.pointSizeMode = pointSizeMode
-    config.minimumPointSize = cell.minimumPointSize
-    config.maximumPointSize = cell.maximumPointSize
-    config.pointSizeScale = cell.pointSizeScale
+    config.pointSizing = cell.pointSizing
     config.holeFillIterations = 0
     variant.configure(&config)
     rasteriser.configuration = config

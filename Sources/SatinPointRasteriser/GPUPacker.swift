@@ -1,16 +1,17 @@
 #if canImport(Metal)
 import Foundation
 import Metal
+import Satin
 import simd
 
-/// GPU implementation of ``PackedPointCloudFixtures/pack(positions:colors:pointsPerBatch:lodLevels:coarseVoxelDivisions:shuffleBatches:)``.
+/// GPU implementation of ``PointCloudPacker/pack(positions:colors:pointsPerBatch:lodLevels:coarseVoxelDivisions:shuffleBatches:)``.
 ///
 /// Packs GPU-resident `positions`/`colors` `MTLBuffer`s straight into a
 /// wholesale ``PointRasteriserPointCloud``'s source buffers — no CPU pack, no
 /// Swift arrays. Replaces the ~2-minute CPU pack for large PLYs with a handful
 /// of compute dispatches.
 ///
-/// The output is **decode-identical** to the CPU ``PackedPointCloudFixtures/pack(positions:colors:pointsPerBatch:lodLevels:coarseVoxelDivisions:shuffleBatches:)``:
+/// The output is **decode-identical** to the CPU ``PointCloudPacker/pack(positions:colors:pointsPerBatch:lodLevels:coarseVoxelDivisions:shuffleBatches:)``:
 /// same Morton order (the CPU reference tie-breaks equal keys by original index,
 /// matching this stable radix sort), same per-batch AABB + 30-bit quantization,
 /// same density LOD levels, same stable level-ascending bucketing with the
@@ -61,13 +62,13 @@ public final class GPUPacker {
     /// - Parameters:
     ///   - device: the Metal device.
     ///   - lodLevels: number of LOD levels (clamped to `1...8`); matches
-    ///     ``PackedPointCloudFixtures/defaultLODLevels``.
+    ///     ``PointCloudPacker/defaultLODLevels``.
     ///   - coarseVoxelDivisions: coarsest-level voxel divisions along the longest
-    ///     axis; matches ``PackedPointCloudFixtures/defaultCoarseVoxelDivisions``.
+    ///     axis; matches ``PointCloudPacker/defaultCoarseVoxelDivisions``.
     public init(
         device: MTLDevice,
-        lodLevels: Int = PackedPointCloudFixtures.defaultLODLevels,
-        coarseVoxelDivisions: Int = PackedPointCloudFixtures.defaultCoarseVoxelDivisions
+        lodLevels: Int = PointCloudPacker.defaultLODLevels,
+        coarseVoxelDivisions: Int = PointCloudPacker.defaultCoarseVoxelDivisions
     ) throws {
         self.device = device
         let clampedLevels = max(1, min(lodLevels, 8))
@@ -88,10 +89,13 @@ public final class GPUPacker {
             self.lodGridCellCount = 0
         }
 
-        let url = PointRasteriser.pipelinesURL
+        let url = PointRasteriserResources.pipelinesURL
             .appendingPathComponent("GPUPacker")
             .appendingPathComponent("Shaders.metal")
-        let source = try String(contentsOf: url, encoding: .utf8)
+        // Satin's compiler expands `#include "..."` textually — the kernels take
+        // `RasterBatch` straight from the shared `PointRasteriserTypes.h`, and
+        // `device.makeLibrary(source:)` has no include path of its own.
+        let source = try MetalFileCompiler(watch: false).parse(url)
         // Disable fast math: the pack must be bit-identical to the CPU reference,
         // which uses IEEE-correctly-rounded division. Fast math makes GPU
         // division/reciprocal approximate (±1 ULP), which flips the low bit of

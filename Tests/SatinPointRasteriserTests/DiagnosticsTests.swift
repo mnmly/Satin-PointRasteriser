@@ -27,8 +27,8 @@ private func makeRasteriser(device: MTLDevice, size: Int = 128) -> (PointRasteri
     let context = Context(device: device, sampleCount: 1, colorPixelFormat: .rgba8Unorm, depthPixelFormat: .depth32Float)
     let rasteriser = PointRasteriser(context: context)
     rasteriser.setup()
-    rasteriser.configuration.pointSizeScale = 6
-    let cloud = PointRasteriserPointCloud(context: context, packed: PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 8))
+    rasteriser.configuration.pointSizing = .screenSpace(pixels: 6)
+    let cloud = PointRasteriserPointCloud(context: context, packed: PointCloudFixtures.cubeGrid(pointsPerAxis: 8))
     rasteriser.addPointCloud(cloud)
     rasteriser.resize(size: (Float(size), Float(size)), scaleFactor: 1)
     let camera = PerspectiveCamera(context: context, position: [0, 0, 2.4], near: 0.01, far: 100, fov: 45)
@@ -42,7 +42,7 @@ private func makeRasteriser(device: MTLDevice, size: Int = 128) -> (PointRasteri
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
     // A real, compilable shader file — only the kernel name is wrong.
-    let pipelineURL = PointRasteriser.pipelinesURL
+    let pipelineURL = PointRasteriserResources.pipelinesURL
         .appendingPathComponent("Clear")
         .appendingPathComponent("Shaders.metal")
     let processor = LodClearProcessor(device: device, pipelineURL: pipelineURL, live: false)
@@ -72,9 +72,9 @@ private func makeRasteriser(device: MTLDevice, size: Int = 128) -> (PointRasteri
 
     // Sabotage the pipeline directory so every pass fails to compile, proving
     // the sink PointRasteriser injects into its processors is actually wired up.
-    let realPipelinesURL = PointRasteriser.pipelinesURL
-    PointRasteriser.pipelinesURL = URL(fileURLWithPath: "/nonexistent/PointRasteriserPipelines")
-    defer { PointRasteriser.pipelinesURL = realPipelinesURL }
+    let realPipelinesURL = PointRasteriserResources.pipelinesURL
+    PointRasteriserResources.pipelinesURL = URL(fileURLWithPath: "/nonexistent/PointRasteriserPipelines")
+    defer { PointRasteriserResources.pipelinesURL = realPipelinesURL }
 
     let (rasteriser, context, camera) = makeRasteriser(device: device)
     rasteriser.update(renderContext: context, camera: camera, viewport: simd_float4(0, 0, 128, 128), index: 0)
@@ -103,7 +103,7 @@ private func makeRasteriser(device: MTLDevice, size: Int = 128) -> (PointRasteri
 
     // Correctly named processor → the pipeline compiles; only the uniform
     // pushes below are wrong.
-    let processor = ClearProcessor(device: device, pipelinesURL: PointRasteriser.pipelinesURL, live: false)
+    let processor = ClearProcessor(device: device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: false)
     #expect(processor.updatePipeline != nil, "Clear kernel should compile")
 
     let collector = DiagnosticCollector()
@@ -221,8 +221,8 @@ private func makeRasteriser(device: MTLDevice, size: Int = 128) -> (PointRasteri
     let context = Context(device: device, sampleCount: 1, colorPixelFormat: .rgba8Unorm, depthPixelFormat: .depth32Float)
     let rasteriser = PointRasteriser(context: context)
     rasteriser.setup()
-    rasteriser.configuration.pointSizeScale = 5
-    let packed = PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 16)
+    rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
+    let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 16)
     let cloud = PointRasteriserPointCloud(context: context, packed: packed, lodCapacity: 64)
     cloud.label = "TinyCapacityCloud"
     rasteriser.addPointCloud(cloud)
@@ -314,8 +314,8 @@ private func writeSketchKernel(_ source: String, name: String = "diag", at url: 
     // identify *which* instance failed.
     #expect(reported.first?.message.contains("computeDisplacementt") == true)
     #expect(reported.first?.message.contains(url.lastPathComponent) == true)
-    // A dead displacement pass must not have flipped the global apply flag.
-    #expect(!rasteriser.configuration.applyDisplacement)
+    // A dead displacement pass must not have claimed the displacement slot.
+    #expect(!rasteriser.isDisplacementActive)
 }
 
 @Test func tintPassWithBrokenSourceReportsCompilationFailure() {

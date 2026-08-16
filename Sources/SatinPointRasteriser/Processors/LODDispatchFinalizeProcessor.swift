@@ -4,14 +4,14 @@ import Satin
 /// Single-thread pass: reads the LOD survivor count, clamps it to the cloud's
 /// capacity, and writes the indirect dispatch args for the depth/color passes.
 /// See `LODDispatchFinalize/Shaders.metal`.
-open class LODDispatchFinalizeProcessor: BasePointRasteriserProcessor {
-    public var lodStatsBuffer: MTLBuffer? { didSet { set(lodStatsBuffer, index: .Custom0) } }
-    public var dispatchArgsBuffer: MTLBuffer? { didSet { set(dispatchArgsBuffer, index: .Custom1) } }
+final class LODDispatchFinalizeProcessor: BasePointRasteriserProcessor {
+    var lodStatsBuffer: MTLBuffer? { didSet { set(lodStatsBuffer, index: .Custom0) } }
+    var dispatchArgsBuffer: MTLBuffer? { didSet { set(dispatchArgsBuffer, index: .Custom1) } }
 
     /// Per-cloud LOD capacity, bound via `setBytes` at Custom2.
-    public var lodCapacity: UInt32 = 0
+    var lodCapacity: UInt32 = 0
 
-    open override func applyAdditionalBindings(_ computeEncoder: MTLComputeCommandEncoder) {
+    override func applyAdditionalBindings(_ computeEncoder: MTLComputeCommandEncoder) {
         var capacity = lodCapacity
         computeEncoder.setBytes(&capacity, length: MemoryLayout<UInt32>.stride, index: ComputeBufferIndex.Custom2.rawValue)
     }
@@ -20,7 +20,7 @@ open class LODDispatchFinalizeProcessor: BasePointRasteriserProcessor {
         lodStatsBuffer != nil && dispatchArgsBuffer != nil
     }
 
-    open override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
+    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
         encodeIfReady(commandBuffer, isReady: isEncodeReady)
     }
 
@@ -32,7 +32,7 @@ open class LODDispatchFinalizeProcessor: BasePointRasteriserProcessor {
     // ("threadsPerThreadgroup … must be multiples of 32"). Matches the original
     // Satin-ComputeRasteriser `CullFinalizeProcessor`.
 #if os(macOS) || os(iOS) || os(visionOS)
-    open override func dispatchThreads(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
+    override func dispatchThreads(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
         computeEncoder.dispatchThreads(
             MTLSize(width: 32, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
@@ -40,7 +40,7 @@ open class LODDispatchFinalizeProcessor: BasePointRasteriserProcessor {
     }
 #endif
 
-    open override func dispatchThreadgroups(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
+    override func dispatchThreadgroups(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
         computeEncoder.dispatchThreadgroups(
             MTLSize(width: 1, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)

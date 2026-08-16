@@ -2,60 +2,28 @@ import Metal
 import Satin
 import simd
 
-/// Shared projection/point-size uniforms + files-ring binding for the
-/// nearest-mode rasterization passes (winner64 / depth / index).
-open class NearestRasterProcessor: BasePointRasteriserProcessor {
-    public var screenSize: SIMD2<UInt32> = .zero {
-        didSet { set("screenSize", simd_int2(Int32(screenSize.x), Int32(screenSize.y))) }
-    }
-    public var viewMatrix: simd_float4x4 = matrix_identity_float4x4 {
-        didSet { set("viewMatrix", viewMatrix) }
-    }
-    public var projectionMatrix: simd_float4x4 = matrix_identity_float4x4 {
-        didSet { set("projectionMatrix", projectionMatrix) }
-    }
-    public var pointSizeMode: PointSizeMode = .screenSpace {
-        didSet { set("pointSizeMode", Int(pointSizeMode.rawValue)) }
-    }
-    public var minimumPointSize: Float = 1.0 {
-        didSet { set("minimumPointSize", minimumPointSize) }
-    }
-    public var maximumPointSize: Float = 1.0 {
-        didSet { set("maximumPointSize", maximumPointSize) }
-    }
-    public var pointSizeScale: Float = 1.0 {
-        didSet { set("pointSizeScale", pointSizeScale) }
-    }
+/// Files-ring binding + indirect dispatch shared by the nearest-mode
+/// rasterization passes (winner64 / depth / index), on top of the projection /
+/// point-size uniforms in ``PointProjectionProcessor``.
+class NearestRasterProcessor: PointProjectionProcessor {
+    var lodPositionsBuffer: MTLBuffer? { didSet { set(lodPositionsBuffer, index: .Custom0) } }
+    var filesBuffer: MTLBuffer? { didSet { set(filesBuffer, index: .Custom1) } }
+    var filesBufferOffset: Int = 0
+    var indirectArgsBuffer: MTLBuffer?
 
-    public var lodPositionsBuffer: MTLBuffer? { didSet { set(lodPositionsBuffer, index: .Custom0) } }
-    public var filesBuffer: MTLBuffer? { didSet { set(filesBuffer, index: .Custom1) } }
-    public var filesBufferOffset: Int = 0
-    public var indirectArgsBuffer: MTLBuffer?
-
-    open override func applyAdditionalBindings(_ computeEncoder: MTLComputeCommandEncoder) {
+    override func applyAdditionalBindings(_ computeEncoder: MTLComputeCommandEncoder) {
         if let filesBuffer {
             computeEncoder.setBuffer(filesBuffer, offset: filesBufferOffset, index: ComputeBufferIndex.Custom1.rawValue)
         }
     }
 
-    open override func setup() {
-        super.setup()
-        set("screenSize", simd_int2(Int32(screenSize.x), Int32(screenSize.y)))
-        set("viewMatrix", viewMatrix)
-        set("projectionMatrix", projectionMatrix)
-        set("pointSizeMode", Int(pointSizeMode.rawValue))
-        set("minimumPointSize", minimumPointSize)
-        set("maximumPointSize", maximumPointSize)
-        set("pointSizeScale", pointSizeScale)
-    }
-
 #if os(macOS) || os(iOS) || os(visionOS)
-    open override func dispatchThreads(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
+    override func dispatchThreads(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
         dispatchThreadgroups(computeEncoder: computeEncoder, pipeline: pipeline, iteration: iteration)
     }
 #endif
 
-    open override func dispatchThreadgroups(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
+    override func dispatchThreadgroups(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
         guard let indirectArgsBuffer else { return }
         computeEncoder.dispatchThreadgroups(
             indirectBuffer: indirectArgsBuffer,
@@ -66,73 +34,71 @@ open class NearestRasterProcessor: BasePointRasteriserProcessor {
 }
 
 /// Apple9+ single-pass 64-bit winner selection. See `NearestWinner64/Shaders.metal`.
-open class NearestWinner64Processor: NearestRasterProcessor {
+final class NearestWinner64Processor: NearestRasterProcessor {
     /// 64-bit packed depth|index winner buffer (`atomic_ulong` per pixel).
-    public var winnerBuffer: MTLBuffer? { didSet { set(winnerBuffer, index: .Custom2) } }
-    public var lodStatsBuffer: MTLBuffer? { didSet { set(lodStatsBuffer, index: .Custom3) } }
+    var winnerBuffer: MTLBuffer? { didSet { set(winnerBuffer, index: .Custom2) } }
+    var lodStatsBuffer: MTLBuffer? { didSet { set(lodStatsBuffer, index: .Custom3) } }
 
     var isEncodeReady: Bool {
         screenSize.x > 0 && lodPositionsBuffer != nil && filesBuffer != nil
             && winnerBuffer != nil && lodStatsBuffer != nil && indirectArgsBuffer != nil
     }
 
-    open override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
+    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
         encodeIfReady(commandBuffer, isReady: isEncodeReady)
     }
 }
 
 /// Portable fallback pass 1: 32-bit nearest depth. See `NearestDepth/Shaders.metal`.
-open class NearestDepthProcessor: NearestRasterProcessor {
-    public var depthsBuffer: MTLBuffer? { didSet { set(depthsBuffer, index: .Custom2) } }
-    public var lodStatsBuffer: MTLBuffer? { didSet { set(lodStatsBuffer, index: .Custom3) } }
+final class NearestDepthProcessor: NearestRasterProcessor {
+    var depthsBuffer: MTLBuffer? { didSet { set(depthsBuffer, index: .Custom2) } }
+    var lodStatsBuffer: MTLBuffer? { didSet { set(lodStatsBuffer, index: .Custom3) } }
 
     var isEncodeReady: Bool {
         screenSize.x > 0 && lodPositionsBuffer != nil && filesBuffer != nil
             && depthsBuffer != nil && lodStatsBuffer != nil && indirectArgsBuffer != nil
     }
 
-    open override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
+    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
         encodeIfReady(commandBuffer, isReady: isEncodeReady)
     }
 }
 
 /// Portable fallback pass 2: winning lodIndex. See `NearestIndex/Shaders.metal`.
-open class NearestIndexProcessor: NearestRasterProcessor {
-    public var depthsBuffer: MTLBuffer? { didSet { set(depthsBuffer, index: .Custom2) } }
-    public var indicesBuffer: MTLBuffer? { didSet { set(indicesBuffer, index: .Custom3) } }
-    public var lodStatsBuffer: MTLBuffer? { didSet { set(lodStatsBuffer, index: .Custom4) } }
+final class NearestIndexProcessor: NearestRasterProcessor {
+    var depthsBuffer: MTLBuffer? { didSet { set(depthsBuffer, index: .Custom2) } }
+    var indicesBuffer: MTLBuffer? { didSet { set(indicesBuffer, index: .Custom3) } }
+    var lodStatsBuffer: MTLBuffer? { didSet { set(lodStatsBuffer, index: .Custom4) } }
 
     var isEncodeReady: Bool {
         screenSize.x > 0 && lodPositionsBuffer != nil && filesBuffer != nil
             && depthsBuffer != nil && indicesBuffer != nil && lodStatsBuffer != nil && indirectArgsBuffer != nil
     }
 
-    open override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
+    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
         encodeIfReady(commandBuffer, isReady: isEncodeReady)
     }
 }
 
 /// Unpack the 64-bit winner buffer into uint depth + index buffers. One thread
 /// per pixel. See `NearestSplit/Shaders.metal`.
-open class NearestSplitProcessor: BasePointRasteriserProcessor {
-    public var pixelCount: Int = 0 {
-        didSet { set("pixelCount", pixelCount) }
-    }
-    public var winnerBuffer: MTLBuffer? { didSet { set(winnerBuffer, index: .Custom0) } }
-    public var depthsBuffer: MTLBuffer? { didSet { set(depthsBuffer, index: .Custom1) } }
-    public var indicesBuffer: MTLBuffer? { didSet { set(indicesBuffer, index: .Custom2) } }
+final class NearestSplitProcessor: BasePointRasteriserProcessor {
+    var pixelCount: Int = 0 { didSet { pushUniforms() } }
+    var winnerBuffer: MTLBuffer? { didSet { set(winnerBuffer, index: .Custom0) } }
+    var depthsBuffer: MTLBuffer? { didSet { set(depthsBuffer, index: .Custom1) } }
+    var indicesBuffer: MTLBuffer? { didSet { set(indicesBuffer, index: .Custom2) } }
 
-    open override func setup() {
-        super.setup()
+    override func pushUniforms() {
+        super.pushUniforms()
         set("pixelCount", pixelCount)
     }
 
-    open override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
+    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
         encodeIfReady(commandBuffer, isReady: pixelCount > 0 && winnerBuffer != nil && depthsBuffer != nil && indicesBuffer != nil)
     }
 
 #if os(macOS) || os(iOS) || os(visionOS)
-    open override func dispatchThreads(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
+    override func dispatchThreads(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
         computeEncoder.dispatchThreads(
             MTLSize(width: pixelCount, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: min(pipeline.maxTotalThreadsPerThreadgroup, 256), height: 1, depth: 1)
@@ -140,7 +106,7 @@ open class NearestSplitProcessor: BasePointRasteriserProcessor {
     }
 #endif
 
-    open override func dispatchThreadgroups(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
+    override func dispatchThreadgroups(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
         let threads = min(pipeline.maxTotalThreadsPerThreadgroup, 256)
         computeEncoder.dispatchThreadgroups(
             MTLSize(width: (pixelCount + threads - 1) / threads, height: 1, depth: 1),
@@ -150,43 +116,27 @@ open class NearestSplitProcessor: BasePointRasteriserProcessor {
 }
 
 /// Nearest reject + resolve (one thread per pixel). See `NearestResolve/Shaders.metal`.
-open class NearestResolveProcessor: BasePointRasteriserProcessor {
-    public var width: Int = 0 {
-        didSet { set("screenSize", simd_int2(Int32(width), Int32(height))) }
-    }
-    public var height: Int = 0 {
-        didSet { set("screenSize", simd_int2(Int32(width), Int32(height))) }
-    }
-    public var backgroundColor: SIMD4<Float> = .zero {
-        didSet { set("backgroundColor", backgroundColor) }
-    }
-    public var invProjectionMatrix: simd_float4x4 = matrix_identity_float4x4 {
-        didSet { set("invProjectionMatrix", invProjectionMatrix) }
-    }
-    public var enablePointRejection: Bool = false {
-        didSet { set("enablePointRejection", enablePointRejection ? 1 : 0) }
-    }
-    public var rejectionConeThreshold: Float = 0.5 {
-        didSet { set("rejectionConeThreshold", rejectionConeThreshold) }
-    }
-    public var isOrthographic: Bool = false {
-        didSet { set("isOrthographic", isOrthographic ? 1 : 0) }
-    }
+final class NearestResolveProcessor: BasePointRasteriserProcessor {
+    var width: Int = 0 { didSet { pushUniforms() } }
+    var height: Int = 0 { didSet { pushUniforms() } }
+    var backgroundColor: SIMD4<Float> = .zero { didSet { pushUniforms() } }
+    var invProjectionMatrix: simd_float4x4 = matrix_identity_float4x4 { didSet { pushUniforms() } }
+    var enablePointRejection: Bool = false { didSet { pushUniforms() } }
+    var rejectionConeThreshold: Float = 0.5 { didSet { pushUniforms() } }
+    var isOrthographic: Bool = false { didSet { pushUniforms() } }
     /// Relative reverse-Z band within which a nearer neighbor is treated as the
     /// same splatted surface (not an occluder) in the rejection cone test, so
     /// multi-pixel splats don't self-reject into black rims.
-    public var depthTolerance: Float = 0.01 {
-        didSet { set("depthTolerance", depthTolerance) }
-    }
+    var depthTolerance: Float = 0.01 { didSet { pushUniforms() } }
 
-    public var depthsBuffer: MTLBuffer? { didSet { set(depthsBuffer, index: .Custom0) } }
-    public var indicesBuffer: MTLBuffer? { didSet { set(indicesBuffer, index: .Custom1) } }
-    public var lodColorsBuffer: MTLBuffer? { didSet { set(lodColorsBuffer, index: .Custom2) } }
-    public var outputTexture: MTLTexture? { didSet { set(outputTexture, index: .Custom0) } }
-    public var depthTexture: MTLTexture? { didSet { set(depthTexture, index: .Custom1) } }
+    var depthsBuffer: MTLBuffer? { didSet { set(depthsBuffer, index: .Custom0) } }
+    var indicesBuffer: MTLBuffer? { didSet { set(indicesBuffer, index: .Custom1) } }
+    var lodColorsBuffer: MTLBuffer? { didSet { set(lodColorsBuffer, index: .Custom2) } }
+    var outputTexture: MTLTexture? { didSet { set(outputTexture, index: .Custom0) } }
+    var depthTexture: MTLTexture? { didSet { set(depthTexture, index: .Custom1) } }
 
-    open override func setup() {
-        super.setup()
+    override func pushUniforms() {
+        super.pushUniforms()
         set("screenSize", simd_int2(Int32(width), Int32(height)))
         set("backgroundColor", backgroundColor)
         set("invProjectionMatrix", invProjectionMatrix)
@@ -196,7 +146,7 @@ open class NearestResolveProcessor: BasePointRasteriserProcessor {
         set("depthTolerance", depthTolerance)
     }
 
-    open override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
+    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
         encodeIfReady(
             commandBuffer,
             isReady: width > 0 && height > 0
@@ -206,7 +156,7 @@ open class NearestResolveProcessor: BasePointRasteriserProcessor {
     }
 
 #if os(macOS) || os(iOS) || os(visionOS)
-    open override func dispatchThreads(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
+    override func dispatchThreads(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
         let tw = max(pipeline.threadExecutionWidth, 1)
         let th = max(1, pipeline.maxTotalThreadsPerThreadgroup / tw)
         computeEncoder.dispatchThreads(
@@ -216,7 +166,7 @@ open class NearestResolveProcessor: BasePointRasteriserProcessor {
     }
 #endif
 
-    open override func dispatchThreadgroups(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
+    override func dispatchThreadgroups(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
         let tw = 16, th = 16
         computeEncoder.dispatchThreadgroups(
             MTLSize(width: (width + tw - 1) / tw, height: (height + th - 1) / th, depth: 1),

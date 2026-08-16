@@ -8,6 +8,13 @@ import Foundation
 /// Internal difference (transparent to sketches): `scr_resolve*Thread`
 /// binary-searches the batch table by `firstPoint` because this package packs
 /// points contiguously rather than in fixed-stride slots.
+///
+/// - Important: these strings are the **sketch ABI**. Every user kernel is
+///   compiled against this exact text, so the two published preambles are pinned
+///   byte-for-byte by `ScrSketchPreambleTests` against reference copies. Both are
+///   emitted from one template (``preamble(effect:slotPrefix:infoType:...)``);
+///   the column padding below is what keeps that template's output identical to
+///   the hand-written originals, so treat the widths as load-bearing.
 enum ScrSketchPreamble {
     /// Shared helper body (decode + colour) parameterised by nothing — identical
     /// across both passes.
@@ -78,6 +85,25 @@ enum ScrSketchPreamble {
     }
     """
 
+    /// Right-pad with spaces to `width` (never truncates). The generated MSL is
+    /// column-aligned for readability in a sketch author's error messages; these
+    /// widths reproduce the original hand-written layout exactly.
+    private static func pad(_ text: String, _ width: Int) -> String {
+        text.count >= width ? text : text + String(repeating: " ", count: width - text.count)
+    }
+
+    /// The buffer-slot `#define` block, e.g. `#define SCR_DISP_BUF_BATCHES   0`.
+    /// Slot values are the ABI (0–7 auto-bound, 8–15 user).
+    private static func slotDefines(prefix: String) -> String {
+        let slots = [
+            "BATCHES", "XYZ_LOW", "XYZ_MED", "XYZ_HIGH", "LEVELS", "OUT", "INFO", "COLORS",
+            "USER0", "USER1", "USER2", "USER3", "USER4", "USER5", "USER6", "USER7",
+        ]
+        return slots.enumerated()
+            .map { "#define " + pad("\(prefix)_\($1)", 23) + "\($0)" }
+            .joined(separator: "\n")
+    }
+
     /// The `scr_resolve*Thread` body: binary-search the batch table by
     /// `firstPoint` (contiguous packing) — id is the pack-order point index.
     private static func resolveThread(fn: String, infoType: String) -> String {
@@ -107,93 +133,75 @@ enum ScrSketchPreamble {
         """
     }
 
-    static let displacement: String = """
-    // Auto-generated displacement preamble — SatinPointRasteriser.
-    #include <metal_stdlib>
-    using namespace metal;
+    /// The `SCR_*_KERNEL_BUFFERS` macro: the eight auto-bound parameters, each
+    /// declaration padded to a fixed column before its `[[buffer(...)]]`.
+    private static func kernelBuffersMacro(name: String, slotPrefix: String, infoType: String, outputType: String, outputName: String) -> String {
+        let declarationColumn = 45
+        let parameters: [(declaration: String, slot: String)] = [
+            ("device const RasterBatch *batches", "BATCHES"),
+            ("device const uint        *xyzLow", "XYZ_LOW"),
+            ("device const uint        *xyzMed", "XYZ_MED"),
+            ("device const uint        *xyzHigh", "XYZ_HIGH"),
+            ("device const uchar       *levels", "LEVELS"),
+            ("device       " + pad(outputType, 12) + "*" + outputName, "OUT"),
+            ("constant     \(infoType) &_scrInfo", "INFO"),
+            ("device const uint        *colors", "COLORS"),
+        ]
+        let lines = parameters.map { "    " + pad($0.declaration, declarationColumn) + "[[buffer(\(slotPrefix)_\($0.slot))]]" }
+        return "#define \(name) \\\n" + lines.joined(separator: ", \\\n")
+    }
 
-    \(decodeHelpers)
+    /// One preamble. The only differences between the two published strings are
+    /// the arguments here.
+    private static func preamble(
+        effect: String,
+        slotPrefix: String,
+        infoType: String,
+        resolveFunction: String,
+        kernelBuffersMacroName: String,
+        outputType: String,
+        outputName: String
+    ) -> String {
+        """
+        // Auto-generated \(effect) preamble — SatinPointRasteriser.
+        #include <metal_stdlib>
+        using namespace metal;
 
-    #define SCR_DISP_BUF_BATCHES   0
-    #define SCR_DISP_BUF_XYZ_LOW   1
-    #define SCR_DISP_BUF_XYZ_MED   2
-    #define SCR_DISP_BUF_XYZ_HIGH  3
-    #define SCR_DISP_BUF_LEVELS    4
-    #define SCR_DISP_BUF_OUT       5
-    #define SCR_DISP_BUF_INFO      6
-    #define SCR_DISP_BUF_COLORS    7
-    #define SCR_DISP_BUF_USER0     8
-    #define SCR_DISP_BUF_USER1     9
-    #define SCR_DISP_BUF_USER2     10
-    #define SCR_DISP_BUF_USER3     11
-    #define SCR_DISP_BUF_USER4     12
-    #define SCR_DISP_BUF_USER5     13
-    #define SCR_DISP_BUF_USER6     14
-    #define SCR_DISP_BUF_USER7     15
+        \(decodeHelpers)
 
-    typedef struct {
-        uint pointsPerBatch;
-        uint scr_batchCount;
-        uint scr_totalPoints;
-        uint scr_reserved;
-    } ScrDisplacementInfo;
+        \(slotDefines(prefix: slotPrefix))
 
-    \(resolveThread(fn: "scr_resolveDisplacementThread", infoType: "ScrDisplacementInfo"))
+        typedef struct {
+            uint pointsPerBatch;
+            uint scr_batchCount;
+            uint scr_totalPoints;
+            uint scr_reserved;
+        } \(infoType);
 
-    #define SCR_DISPLACEMENT_KERNEL_BUFFERS \\
-        device const RasterBatch *batches            [[buffer(SCR_DISP_BUF_BATCHES)]], \\
-        device const uint        *xyzLow             [[buffer(SCR_DISP_BUF_XYZ_LOW)]], \\
-        device const uint        *xyzMed             [[buffer(SCR_DISP_BUF_XYZ_MED)]], \\
-        device const uint        *xyzHigh            [[buffer(SCR_DISP_BUF_XYZ_HIGH)]], \\
-        device const uchar       *levels             [[buffer(SCR_DISP_BUF_LEVELS)]], \\
-        device       float3      *displacements      [[buffer(SCR_DISP_BUF_OUT)]], \\
-        constant     ScrDisplacementInfo &_scrInfo   [[buffer(SCR_DISP_BUF_INFO)]], \\
-        device const uint        *colors             [[buffer(SCR_DISP_BUF_COLORS)]]
+        \(resolveThread(fn: resolveFunction, infoType: infoType))
 
-    """
+        \(kernelBuffersMacro(name: kernelBuffersMacroName, slotPrefix: slotPrefix, infoType: infoType, outputType: outputType, outputName: outputName))
 
-    static let tint: String = """
-    // Auto-generated tint preamble — SatinPointRasteriser.
-    #include <metal_stdlib>
-    using namespace metal;
+        """
+    }
 
-    \(decodeHelpers)
+    static let displacement: String = preamble(
+        effect: "displacement",
+        slotPrefix: "SCR_DISP_BUF",
+        infoType: "ScrDisplacementInfo",
+        resolveFunction: "scr_resolveDisplacementThread",
+        kernelBuffersMacroName: "SCR_DISPLACEMENT_KERNEL_BUFFERS",
+        outputType: "float3",
+        outputName: "displacements"
+    )
 
-    #define SCR_TINT_BUF_BATCHES   0
-    #define SCR_TINT_BUF_XYZ_LOW   1
-    #define SCR_TINT_BUF_XYZ_MED   2
-    #define SCR_TINT_BUF_XYZ_HIGH  3
-    #define SCR_TINT_BUF_LEVELS    4
-    #define SCR_TINT_BUF_OUT       5
-    #define SCR_TINT_BUF_INFO      6
-    #define SCR_TINT_BUF_COLORS    7
-    #define SCR_TINT_BUF_USER0     8
-    #define SCR_TINT_BUF_USER1     9
-    #define SCR_TINT_BUF_USER2     10
-    #define SCR_TINT_BUF_USER3     11
-    #define SCR_TINT_BUF_USER4     12
-    #define SCR_TINT_BUF_USER5     13
-    #define SCR_TINT_BUF_USER6     14
-    #define SCR_TINT_BUF_USER7     15
-
-    typedef struct {
-        uint pointsPerBatch;
-        uint scr_batchCount;
-        uint scr_totalPoints;
-        uint scr_reserved;
-    } ScrTintInfo;
-
-    \(resolveThread(fn: "scr_resolveTintThread", infoType: "ScrTintInfo"))
-
-    #define SCR_TINT_KERNEL_BUFFERS \\
-        device const RasterBatch *batches            [[buffer(SCR_TINT_BUF_BATCHES)]], \\
-        device const uint        *xyzLow             [[buffer(SCR_TINT_BUF_XYZ_LOW)]], \\
-        device const uint        *xyzMed             [[buffer(SCR_TINT_BUF_XYZ_MED)]], \\
-        device const uint        *xyzHigh            [[buffer(SCR_TINT_BUF_XYZ_HIGH)]], \\
-        device const uchar       *levels             [[buffer(SCR_TINT_BUF_LEVELS)]], \\
-        device       float4      *tints              [[buffer(SCR_TINT_BUF_OUT)]], \\
-        constant     ScrTintInfo &_scrInfo           [[buffer(SCR_TINT_BUF_INFO)]], \\
-        device const uint        *colors             [[buffer(SCR_TINT_BUF_COLORS)]]
-
-    """
+    static let tint: String = preamble(
+        effect: "tint",
+        slotPrefix: "SCR_TINT_BUF",
+        infoType: "ScrTintInfo",
+        resolveFunction: "scr_resolveTintThread",
+        kernelBuffersMacroName: "SCR_TINT_KERNEL_BUFFERS",
+        outputType: "float4",
+        outputName: "tints"
+    )
 }

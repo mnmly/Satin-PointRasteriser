@@ -31,7 +31,71 @@ public final class PointRasteriser: Object, @unchecked Sendable {
                 || configuration.enableLODDither != oldValue.enableLODDither {
                 restartLODSweep()
             }
-            applyConfiguration()
+            // Uniforms are pushed from exactly one place — `pushFrameUniforms`,
+            // driven by `update(...)`. This setter only marks them stale so the
+            // camera-independent subset can be skipped on unchanged frames.
+            configurationDirty = true
+            for diagnostic in configuration.validate() { record(diagnostic) }
+        }
+    }
+
+    /// Set by the ``configuration`` setter, cleared by ``pushFrameUniforms``:
+    /// gates the camera-independent uniforms (which only a config change can
+    /// alter) without gating the per-frame camera ones. Starts `true` so the
+    /// first update pushes them.
+    private var configurationDirty = true
+
+    // MARK: - Effect activation (DisplacementPass / TintPass)
+
+    /// Which pass instance currently owns each per-point effect. `nil` = the
+    /// effect is off and the raster shaders skip its buffer entirely.
+    ///
+    /// Activation is **by pass identity**: a pass claims its slot on `encode`
+    /// and releases it on `disable()` *only if it still holds it*, so a pass can
+    /// never switch off an effect another pass turned on. The slot persists
+    /// across frames until released or claimed by someone else — the same
+    /// lifetime the old rasteriser-global `applyDisplacement` / `applyTint`
+    /// config flags had, minus the ordering hazard.
+    private var displacementSlot: ObjectIdentifier?
+    private var tintSlot: ObjectIdentifier?
+    /// ``TintPass/alphaIsCoverage`` of whichever pass holds ``tintSlot``,
+    /// captured at claim time (the pass reads its own property each encode).
+    private var tintSlotAlphaIsCoverage = false
+
+    /// Whether a ``DisplacementPass`` currently drives this rasteriser's clouds.
+    /// The depth + color passes read each cloud's `displacementBuffer` exactly
+    /// while this is `true`.
+    public var isDisplacementActive: Bool { displacementSlot != nil }
+    /// Whether a ``TintPass`` currently drives this rasteriser's clouds.
+    public var isTintActive: Bool { tintSlot != nil }
+    /// Whether the **active** tint pass is in translucent-defocus
+    /// (weighted-blended OIT) mode; see ``TintPass/alphaIsCoverage``.
+    public var isTintAlphaCoverage: Bool { tintSlot != nil && tintSlotAlphaIsCoverage }
+
+    /// Take ownership of `kind`'s effect slot for `owner`, displacing whoever
+    /// held it. Called by the pass from its `encode`.
+    func claimEffectSlot(_ kind: SketchPassKind, owner: ObjectIdentifier, alphaIsCoverage: Bool) {
+        switch kind {
+        case .displacement:
+            displacementSlot = owner
+        case .tint:
+            tintSlot = owner
+            tintSlotAlphaIsCoverage = alphaIsCoverage
+        }
+    }
+
+    /// Release `kind`'s effect slot — **only** if `owner` still holds it. Calling
+    /// this from a pass that never claimed, or that has since been displaced, is
+    /// a no-op, which is what makes per-frame `disable()` on idle passes safe.
+    func releaseEffectSlot(_ kind: SketchPassKind, owner: ObjectIdentifier) {
+        switch kind {
+        case .displacement:
+            guard displacementSlot == owner else { return }
+            displacementSlot = nil
+        case .tint:
+            guard tintSlot == owner else { return }
+            tintSlot = nil
+            tintSlotAlphaIsCoverage = false
         }
     }
 
@@ -43,10 +107,6 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     public func restartLODSweep() {
         for cloud in pointClouds { cloud.restartLODSweep() }
     }
-
-    public nonisolated(unsafe) static var pipelinesURL: URL = {
-        Bundle.module.resourceURL!.appendingPathComponent("Pipelines")
-    }()
 
     /// Resolved RGBA color (`.rgba8Unorm`, private). Alpha 0 where no cloud lands.
     /// Final composited RGBA color (post reject/resolve + hole fill). This is
@@ -284,20 +344,20 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     private static let liveShaders = false
     #endif
 
-    private lazy var lodSelectProcessor = withDiagnostics(LODSelectProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
-    private lazy var lodFinalizeProcessor = withDiagnostics(LODDispatchFinalizeProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
-    private lazy var clearProcessor = withDiagnostics(ClearProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
-    private lazy var depthProcessor = withDiagnostics(DepthPassProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
-    private lazy var colorProcessor = withDiagnostics(ColorPassProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
-    private lazy var resolveProcessor = withDiagnostics(ResolveProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
-    private lazy var holeFillProcessor = withDiagnostics(HoleFillProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
+    private lazy var lodSelectProcessor = withDiagnostics(LODSelectProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
+    private lazy var lodFinalizeProcessor = withDiagnostics(LODDispatchFinalizeProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
+    private lazy var clearProcessor = withDiagnostics(ClearProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
+    private lazy var depthProcessor = withDiagnostics(DepthPassProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
+    private lazy var colorProcessor = withDiagnostics(ColorPassProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
+    private lazy var resolveProcessor = withDiagnostics(ResolveProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
+    private lazy var holeFillProcessor = withDiagnostics(HoleFillProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
 
     // Nearest-point mode.
-    private lazy var nearestWinner64Processor = withDiagnostics(NearestWinner64Processor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
-    private lazy var nearestSplitProcessor = withDiagnostics(NearestSplitProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
-    private lazy var nearestDepthProcessor = withDiagnostics(NearestDepthProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
-    private lazy var nearestIndexProcessor = withDiagnostics(NearestIndexProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
-    private lazy var nearestResolveProcessor = withDiagnostics(NearestResolveProcessor(device: context.device, pipelinesURL: Self.pipelinesURL, live: Self.liveShaders))
+    private lazy var nearestWinner64Processor = withDiagnostics(NearestWinner64Processor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
+    private lazy var nearestSplitProcessor = withDiagnostics(NearestSplitProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
+    private lazy var nearestDepthProcessor = withDiagnostics(NearestDepthProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
+    private lazy var nearestIndexProcessor = withDiagnostics(NearestIndexProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
+    private lazy var nearestResolveProcessor = withDiagnostics(NearestResolveProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
 
     /// The three nearest raster processors that share the projection /
     /// point-size uniforms, hoisted so the per-frame push isn't rebuilding an
@@ -313,7 +373,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     private lazy var postMaterial: SourceMaterial = {
         let material = SourceMaterial(
             context: context,
-            pipelineURL: Self.pipelinesURL.appendingPathComponent("PointRasteriserPost.metal"),
+            pipelineURL: PointRasteriserResources.pipelinesURL.appendingPathComponent("PointRasteriserPost.metal"),
             live: true
         )
         material.label = "PointRasteriserPost"
@@ -335,7 +395,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     private lazy var postDepthMaterial: SourceMaterial = {
         let material = SourceMaterial(
             context: context,
-            pipelineURL: Self.pipelinesURL.appendingPathComponent("PointRasteriserPost.metal"),
+            pipelineURL: PointRasteriserResources.pipelinesURL.appendingPathComponent("PointRasteriserPost.metal"),
             live: true
         )
         material.label = "PointRasteriserPostDepth"
@@ -415,7 +475,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
 
     public override func setup() {
         super.setup()
-        applyConfiguration()
+        for diagnostic in configuration.validate() { record(diagnostic) }
         if viewport.z > 0, viewport.w > 0 {
             resizeResources()
         }
@@ -435,23 +495,67 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         // Rasterisation runs at the supersampled internal resolution.
         let (scaledWidth, scaledHeight) = scaledPixelSize
         let screenSize = SIMD2<UInt32>(UInt32(scaledWidth), UInt32(scaledHeight))
-        // Point footprints are specified in pixels: the min/max clamps are pixel
-        // sizes, so they scale with `renderScale` to hold the on-screen
-        // footprint constant. `pointSizeScale` is pixel-like in screen-space
-        // mode (scale it) but a world-space radius otherwise (leave it — the
-        // already-scaled `screenSize` carries the resolution through).
-        let s = max(1.0, renderScale)
-        let scaledMinPointSize = configuration.minimumPointSize * s
-        let scaledMaxPointSize = configuration.maximumPointSize * s
-        let scaledPointSizeScale = configuration.pointSizeMode == .screenSpace
-            ? configuration.pointSizeScale * s
-            : configuration.pointSizeScale
 
         // Stash the selection-affecting camera state so `encode` can build the
         // full-sweep LODSelect skip key (see ``LODSelectKey``).
         selectionViewMatrix = camera.viewMatrix
         selectionProjectionMatrix = camera.projectionMatrix
         selectionScreenSize = screenSize
+
+        pushFrameUniforms(camera: camera, screenSize: screenSize)
+
+        // Previous-frame view-projection for motion-blur velocity, keyed per
+        // camera so stereo stays correct (each eye its own prev state).
+        let camKey = ObjectIdentifier(camera)
+        currentCameraKey = camKey
+        let prevVP = previousViewProjection[camKey] ?? viewProjection
+        for cloud in visiblePointClouds {
+            cloud.updateFiles(viewProjection: viewProjection, modelMatrix: cloud.worldMatrix, prevViewProjection: prevVP)
+        }
+        previousViewProjection[camKey] = viewProjection
+    }
+
+    /// ``PointRasteriserConfiguration/pointSizing`` resolved to the four shader
+    /// uniforms, with the pixel-valued ones multiplied by ``renderScale``.
+    ///
+    /// Footprints are specified in *drawable* pixels: the clamp band scales with
+    /// `renderScale` to hold the on-screen footprint constant, and so does the
+    /// screen-space diameter. A world-space radius is a scene-unit length and is
+    /// left alone — the already-scaled `screenSize` carries the resolution
+    /// through the projection.
+    /// `internal` so the derivation (including the `renderScale` multiplication,
+    /// which used to differ between the two push sites) can be pinned by a test.
+    var pointSizeUniforms: (mode: PointSizeMode, scale: Float, minimum: Float, maximum: Float) {
+        let s = max(1.0, renderScale)
+        let sizing = configuration.pointSizing.uniforms
+        return (
+            mode: sizing.mode,
+            scale: sizing.mode == .screenSpace ? sizing.scale * s : sizing.scale,
+            minimum: sizing.minimumPixels * s,
+            maximum: sizing.maximumPixels * s
+        )
+    }
+
+    /// The **single** place configuration-derived uniforms reach the pass
+    /// processors, called once per ``update(renderContext:camera:viewport:index:)``
+    /// and from nowhere else.
+    ///
+    /// Before 0.2.0 this was split between `update()` and a separate
+    /// `applyConfiguration()` run from the ``configuration`` setter, and the two
+    /// had drifted: the setter pushed **unscaled** point sizes, so under
+    /// `renderScale > 1` any config change landed a frame of wrong footprints if
+    /// anything encoded before the next update. One push point makes that class
+    /// of drift unrepresentable.
+    private func pushFrameUniforms(camera: Camera, screenSize: SIMD2<UInt32>) {
+        // Camera-independent uniforms: only a configuration change can alter
+        // them, so skip the (string-keyed) re-push on unchanged frames.
+        if configurationDirty {
+            configurationDirty = false
+            resolveProcessor.backgroundColor = configuration.backgroundColor
+            nearestResolveProcessor.backgroundColor = configuration.backgroundColor
+        }
+
+        let pointSize = pointSizeUniforms
 
         lodSelectProcessor.screenSize = screenSize
         lodSelectProcessor.viewMatrix = camera.viewMatrix
@@ -475,10 +579,10 @@ public final class PointRasteriser: Object, @unchecked Sendable {
                 processor.screenSize = screenSize
                 processor.viewMatrix = camera.viewMatrix
                 processor.projectionMatrix = camera.projectionMatrix
-                processor.pointSizeMode = configuration.pointSizeMode
-                processor.minimumPointSize = scaledMinPointSize
-                processor.maximumPointSize = scaledMaxPointSize
-                processor.pointSizeScale = scaledPointSizeScale
+                processor.pointSizeMode = pointSize.mode
+                processor.minimumPointSize = pointSize.minimum
+                processor.maximumPointSize = pointSize.maximum
+                processor.pointSizeScale = pointSize.scale
             }
             nearestResolveProcessor.invProjectionMatrix = invProjection
             nearestResolveProcessor.enablePointRejection = configuration.enablePointRejection
@@ -489,32 +593,35 @@ public final class PointRasteriser: Object, @unchecked Sendable {
             depthProcessor.screenSize = screenSize
             depthProcessor.viewMatrix = camera.viewMatrix
             depthProcessor.projectionMatrix = camera.projectionMatrix
-            depthProcessor.pointSizeMode = configuration.pointSizeMode
-            depthProcessor.minimumPointSize = scaledMinPointSize
-            depthProcessor.maximumPointSize = scaledMaxPointSize
-            depthProcessor.pointSizeScale = scaledPointSizeScale
+            depthProcessor.pointSizeMode = pointSize.mode
+            depthProcessor.minimumPointSize = pointSize.minimum
+            depthProcessor.maximumPointSize = pointSize.maximum
+            depthProcessor.pointSizeScale = pointSize.scale
 
             colorProcessor.screenSize = screenSize
             colorProcessor.viewMatrix = camera.viewMatrix
             colorProcessor.projectionMatrix = camera.projectionMatrix
-            colorProcessor.pointSizeMode = configuration.pointSizeMode
-            colorProcessor.minimumPointSize = scaledMinPointSize
-            colorProcessor.maximumPointSize = scaledMaxPointSize
-            colorProcessor.pointSizeScale = scaledPointSizeScale
+            colorProcessor.pointSizeMode = pointSize.mode
+            colorProcessor.minimumPointSize = pointSize.minimum
+            colorProcessor.maximumPointSize = pointSize.maximum
+            colorProcessor.pointSizeScale = pointSize.scale
             colorProcessor.depthTolerance = configuration.depthTolerance
             colorProcessor.colorizeChunks = configuration.colorizeChunks
             colorProcessor.colorizeOverdraw = configuration.colorizeOverdraw
             colorProcessor.antialiasEdges = configuration.pointEdgeAntialiasing
 
-            // Per-point feature flags (identical on depth + color so occlusion agrees).
+            // Per-point feature flags, derived from *slot occupancy* — whichever
+            // DisplacementPass/TintPass currently holds the slot (see
+            // ``isDisplacementActive``). Identical on depth + color so occlusion
+            // agrees.
             let motionBlurOn = configuration.motionBlur > 0
-            let coverage = (configuration.applyTint && configuration.tintAlphaIsCoverage) || motionBlurOn
-            depthProcessor.applyDisplacement = configuration.applyDisplacement
-            depthProcessor.applyTint = configuration.applyTint
-            depthProcessor.tintAlphaIsCoverage = configuration.tintAlphaIsCoverage
-            colorProcessor.applyDisplacement = configuration.applyDisplacement
-            colorProcessor.applyTint = configuration.applyTint
-            colorProcessor.tintAlphaIsCoverage = configuration.tintAlphaIsCoverage
+            let coverage = isTintAlphaCoverage || motionBlurOn
+            depthProcessor.applyDisplacement = isDisplacementActive
+            depthProcessor.applyTint = isTintActive
+            depthProcessor.tintAlphaIsCoverage = isTintAlphaCoverage
+            colorProcessor.applyDisplacement = isDisplacementActive
+            colorProcessor.applyTint = isTintActive
+            colorProcessor.tintAlphaIsCoverage = isTintAlphaCoverage
             colorProcessor.motionBlur = configuration.motionBlur
             colorProcessor.motionBlurSamples = configuration.motionBlurSamples
             colorProcessor.motionBlurMaxSpread = configuration.motionBlurMaxSpread
@@ -529,16 +636,6 @@ public final class PointRasteriser: Object, @unchecked Sendable {
 
             applySimdAggregationDefine()
         }
-
-        // Previous-frame view-projection for motion-blur velocity, keyed per
-        // camera so stereo stays correct (each eye its own prev state).
-        let camKey = ObjectIdentifier(camera)
-        currentCameraKey = camKey
-        let prevVP = previousViewProjection[camKey] ?? viewProjection
-        for cloud in visiblePointClouds {
-            cloud.updateFiles(viewProjection: viewProjection, modelMatrix: cloud.worldMatrix, prevViewProjection: prevVP)
-        }
-        previousViewProjection[camKey] = viewProjection
     }
 
     /// Last frame's `projection · view` per camera (stereo → one per eye), for
@@ -913,18 +1010,19 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         let pyFromBottom = Int((ndc.y * 0.5 + 0.5) * Float(height))
         let py = min(max(height - 1 - pyFromBottom, 0), height - 1)
 
-        // Configure the nearest processors for this camera (subset of update()).
+        // Configure the nearest processors for this camera (subset of update()),
+        // through the same point-size derivation so a pick can't disagree with
+        // what was rendered.
         let screenSize = SIMD2<UInt32>(UInt32(width), UInt32(height))
+        let pointSize = pointSizeUniforms
         for processor in nearestRasterProcessors {
             processor.screenSize = screenSize
             processor.viewMatrix = camera.viewMatrix
             processor.projectionMatrix = camera.projectionMatrix
-            processor.pointSizeMode = configuration.pointSizeMode
-            processor.minimumPointSize = configuration.minimumPointSize * s
-            processor.maximumPointSize = configuration.maximumPointSize * s
-            processor.pointSizeScale = configuration.pointSizeMode == .screenSpace
-                ? configuration.pointSizeScale * s
-                : configuration.pointSizeScale
+            processor.pointSizeMode = pointSize.mode
+            processor.minimumPointSize = pointSize.minimum
+            processor.maximumPointSize = pointSize.maximum
+            processor.pointSizeScale = pointSize.scale
         }
         cloud.updateFiles(viewProjection: camera.projectionMatrix * camera.viewMatrix, modelMatrix: cloud.worldMatrix)
 
@@ -966,7 +1064,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
             }
         }
         guard let lodIndex = bestLodIndex else { return nil }
-        return cloud.frontLodSourceIndex(at: Int(lodIndex))
+        return cloud.frontLODSourceIndex(at: Int(lodIndex))
     }
 
     /// Run `holeFillIterations` neighbor-average passes, ping-ponging color and
@@ -1079,9 +1177,9 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         depthProcessor.lodStatsBuffer = cloud.frontLodStatsBuffer
         depthProcessor.lodSourceIndicesBuffer = cloud.frontLodSourceIndicesBuffer
         depthProcessor.displacementBuffer = cloud.displacementBuffer
-            ?? standIn(readable: configuration.applyDisplacement, forPoints: cloud.totalPoints)
+            ?? standIn(readable: isDisplacementActive, forPoints: cloud.totalPoints)
         depthProcessor.tintBuffer = cloud.tintBuffer
-            ?? standIn(readable: configuration.applyTint, forPoints: cloud.totalPoints)
+            ?? standIn(readable: isTintActive, forPoints: cloud.totalPoints)
         depthProcessor.indirectArgsBuffer = cloud.frontLodDispatchArgsBuffer
         depthProcessor.lodCapacity = capabilities.useIndirectDispatch ? 0 : cloud.lodCapacity
     }
@@ -1095,15 +1193,15 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         colorProcessor.lodStatsBuffer = cloud.frontLodStatsBuffer
         colorProcessor.lodSourceIndicesBuffer = cloud.frontLodSourceIndicesBuffer
         colorProcessor.displacementBuffer = cloud.displacementBuffer
-            ?? standIn(readable: configuration.applyDisplacement, forPoints: cloud.totalPoints)
+            ?? standIn(readable: isDisplacementActive, forPoints: cloud.totalPoints)
         colorProcessor.tintBuffer = cloud.tintBuffer
-            ?? standIn(readable: configuration.applyTint, forPoints: cloud.totalPoints)
+            ?? standIn(readable: isTintActive, forPoints: cloud.totalPoints)
         // Previous-frame displacement, keyed per eye (nil → stand in the current
         // one, i.e. zero displacement velocity this frame). Only read when
         // displacement is on (the shader gates it behind `applyDisplacement`).
         let prev = currentCameraKey.flatMap { cloud.prevDisplacementBuffers[$0] }
             ?? cloud.displacementBuffer
-            ?? standIn(readable: configuration.applyDisplacement, forPoints: cloud.totalPoints)
+            ?? standIn(readable: isDisplacementActive, forPoints: cloud.totalPoints)
         colorProcessor.prevDisplacementBuffer = prev
         colorProcessor.indirectArgsBuffer = cloud.frontLodDispatchArgsBuffer
         colorProcessor.lodCapacity = capabilities.useIndirectDispatch ? 0 : cloud.lodCapacity
@@ -1149,29 +1247,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         return buf
     }
 
-    // MARK: - Configuration / resources
-
-    private func applyConfiguration() {
-        resolveProcessor.backgroundColor = configuration.backgroundColor
-        lodSelectProcessor.enableFrustumCulling = configuration.enableFrustumCulling
-        lodSelectProcessor.lodBias = configuration.lodBias
-        lodSelectProcessor.enableCLOD = configuration.enableCLOD
-        lodSelectProcessor.lodDither = configuration.enableLODDither
-        depthProcessor.pointSizeMode = configuration.pointSizeMode
-        depthProcessor.minimumPointSize = configuration.minimumPointSize
-        depthProcessor.maximumPointSize = configuration.maximumPointSize
-        depthProcessor.pointSizeScale = configuration.pointSizeScale
-        colorProcessor.pointSizeMode = configuration.pointSizeMode
-        colorProcessor.minimumPointSize = configuration.minimumPointSize
-        colorProcessor.maximumPointSize = configuration.maximumPointSize
-        colorProcessor.pointSizeScale = configuration.pointSizeScale
-        colorProcessor.depthTolerance = configuration.depthTolerance
-        colorProcessor.colorizeChunks = configuration.colorizeChunks
-        colorProcessor.colorizeOverdraw = configuration.colorizeOverdraw
-        colorProcessor.antialiasEdges = configuration.pointEdgeAntialiasing
-        nearestResolveProcessor.backgroundColor = configuration.backgroundColor
-        applySimdAggregationDefine()
-    }
+    // MARK: - Resources
 
     private func resizeResources() {
         // Internal buffers render at the supersampled resolution…

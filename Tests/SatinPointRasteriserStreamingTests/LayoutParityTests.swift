@@ -7,8 +7,8 @@ import Testing
 // wouldn't corrupt GPU data directly — but the two types are documented as
 // intentionally field-order-identical (SwiftPDAL's doc comment: "Field order
 // intentionally mirrors SatinComputeRasteriser.RasterBatch"), and streaming
-// code elsewhere assumes it (e.g. the padding3…padding6 packed LOD-count
-// carry-through). This test guards that invariant so a layout drift in
+// code elsewhere assumes it (e.g. the packed LOD-count carry-through into
+// RasterBatch.lodCum01…lodCum67). This test guards that invariant so a layout drift in
 // either package's struct is caught immediately instead of silently
 // producing swapped LOD buckets or AABBs downstream.
 @Test func rasterBatchLayoutMatchesStreamingRasterBatch() {
@@ -26,10 +26,10 @@ import Testing
     #expect(MemoryLayout<RasterBatch>.offset(of: \.numPoints) == MemoryLayout<StreamingRasterBatch>.offset(of: \.numPoints))
     #expect(MemoryLayout<RasterBatch>.offset(of: \.firstPoint) == MemoryLayout<StreamingRasterBatch>.offset(of: \.firstPoint))
     #expect(MemoryLayout<RasterBatch>.offset(of: \.fileIndex) == MemoryLayout<StreamingRasterBatch>.offset(of: \.fileIndex))
-    #expect(MemoryLayout<RasterBatch>.offset(of: \.padding3) == MemoryLayout<StreamingRasterBatch>.offset(of: \.padding3))
-    #expect(MemoryLayout<RasterBatch>.offset(of: \.padding4) == MemoryLayout<StreamingRasterBatch>.offset(of: \.padding4))
-    #expect(MemoryLayout<RasterBatch>.offset(of: \.padding5) == MemoryLayout<StreamingRasterBatch>.offset(of: \.padding5))
-    #expect(MemoryLayout<RasterBatch>.offset(of: \.padding6) == MemoryLayout<StreamingRasterBatch>.offset(of: \.padding6))
+    #expect(MemoryLayout<RasterBatch>.offset(of: \.lodCum01) == MemoryLayout<StreamingRasterBatch>.offset(of: \.padding3))
+    #expect(MemoryLayout<RasterBatch>.offset(of: \.lodCum23) == MemoryLayout<StreamingRasterBatch>.offset(of: \.padding4))
+    #expect(MemoryLayout<RasterBatch>.offset(of: \.lodCum45) == MemoryLayout<StreamingRasterBatch>.offset(of: \.padding5))
+    #expect(MemoryLayout<RasterBatch>.offset(of: \.lodCum67) == MemoryLayout<StreamingRasterBatch>.offset(of: \.padding6))
     #expect(MemoryLayout<RasterBatch>.offset(of: \.padding7) == MemoryLayout<StreamingRasterBatch>.offset(of: \.padding7))
     #expect(MemoryLayout<RasterBatch>.offset(of: \.padding8) == MemoryLayout<StreamingRasterBatch>.offset(of: \.padding8))
 

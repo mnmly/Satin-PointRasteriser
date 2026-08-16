@@ -22,7 +22,7 @@ private func jitteredCloud(count: Int = 4000, seed: UInt64 = 0x5EED) -> ([SIMD3<
 }
 
 @Test func packRoundTripsPositionsAtLevel0WithinQuantizationEpsilon() {
-    let packed = PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 8)
+    let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 8)
     #expect(!packed.batches.isEmpty)
 
     for batch in packed.batches {
@@ -34,7 +34,7 @@ private func jitteredCloud(count: Int = 4000, seed: UInt64 = 0x5EED) -> ([SIMD3<
 
         for localIndex in 0 ..< Int(batch.numPoints) {
             let pointIndex = Int(batch.firstPoint) + localIndex
-            let decoded = PackedPointCloudFixtures.decodePosition30Bit(pointIndex: pointIndex, batch: batch, packed: packed)
+            let decoded = PointCloudPacker.decodePosition30Bit(pointIndex: pointIndex, batch: batch, packed: packed)
             let original = packed.orderedPositions[pointIndex]
             let error = simd_length(decoded - original)
             #expect(error <= epsilon, "point \(pointIndex) decoded error \(error) exceeds epsilon \(epsilon)")
@@ -44,7 +44,7 @@ private func jitteredCloud(count: Int = 4000, seed: UInt64 = 0x5EED) -> ([SIMD3<
 
 @Test func packPerBatchAABBsContainTheirPoints() {
     let (positions, colors) = jitteredCloud()
-    let packed = PackedPointCloudFixtures.pack(
+    let packed = PointCloudPacker.pack(
         positions: positions, colors: colors, pointsPerBatch: 256, lodLevels: 4, coarseVoxelDivisions: 8
     )
     let slop: Float = 1e-4
@@ -63,7 +63,7 @@ private func jitteredCloud(count: Int = 4000, seed: UInt64 = 0x5EED) -> ([SIMD3<
 
 @Test func packLODCumulativeCountsAreConsistent() {
     let (positions, colors) = jitteredCloud()
-    let packed = PackedPointCloudFixtures.pack(
+    let packed = PointCloudPacker.pack(
         positions: positions, colors: colors, pointsPerBatch: 256, lodLevels: 4, coarseVoxelDivisions: 8
     )
     for batch in packed.batches {
@@ -94,7 +94,7 @@ private func jitteredCloud(count: Int = 4000, seed: UInt64 = 0x5EED) -> ([SIMD3<
         SIMD4<Float>(1, 1, 1, 1),
     ]
 
-    let packed = PackedPointCloudFixtures.pack(positions: positions, colors: colors, pointsPerBatch: 2)
+    let packed = PointCloudPacker.pack(positions: positions, colors: colors, pointsPerBatch: 2)
     #expect(packed.pointCount == 5)
 
     let expected: [UInt32: Int] = [
@@ -129,7 +129,7 @@ private func multiset(_ cloud: PackedPointCloud) -> [PositionColorKey: Int] {
 
 @Test func shuffleBatchesPreservesPointBatchAssociationAndPermutesOrder() {
     let (positions, colors) = jitteredCloud(count: 6000, seed: 0xB0CE7)
-    let unshuffled = PackedPointCloudFixtures.pack(
+    let unshuffled = PointCloudPacker.pack(
         positions: positions, colors: colors, pointsPerBatch: 256, lodLevels: 4, coarseVoxelDivisions: 8, shuffleBatches: false
     )
     #expect(unshuffled.batchCount >= 6, "fixture must produce >= 6 batches to exercise the shuffle")
@@ -159,7 +159,7 @@ private func multiset(_ cloud: PackedPointCloud) -> [PositionColorKey: Int] {
             #expect(p.z >= batchMin.z && p.z <= batchMax.z)
 
             // decodePosition30Bit round-trips against the *shuffled* batch/point data too.
-            let decoded = PackedPointCloudFixtures.decodePosition30Bit(pointIndex: pointIndex, batch: batch, packed: shuffled)
+            let decoded = PointCloudPacker.decodePosition30Bit(pointIndex: pointIndex, batch: batch, packed: shuffled)
             #expect(simd_length(decoded - p) <= simd_length(batchMax - batchMin) / Float(pointRasteriserSteps30Bit) * 2 + 1e-4)
         }
     }
@@ -170,10 +170,10 @@ private func multiset(_ cloud: PackedPointCloud) -> [PositionColorKey: Int] {
 
 @Test func packShufflesBatchesByDefault() {
     let (positions, colors) = jitteredCloud(count: 6000, seed: 0x1234)
-    let unshuffled = PackedPointCloudFixtures.pack(
+    let unshuffled = PointCloudPacker.pack(
         positions: positions, colors: colors, pointsPerBatch: 256, lodLevels: 4, coarseVoxelDivisions: 8, shuffleBatches: false
     )
-    let shuffledByDefault = PackedPointCloudFixtures.pack(
+    let shuffledByDefault = PointCloudPacker.pack(
         positions: positions, colors: colors, pointsPerBatch: 256, lodLevels: 4, coarseVoxelDivisions: 8
     )
     #expect(unshuffled.batchCount >= 6)

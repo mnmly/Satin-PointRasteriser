@@ -50,7 +50,7 @@ public enum PLYPointCloudLoader {
     ///   - url: File location of the `.ply` file.
     ///   - pointsPerBatch: Target number of points per packed batch. Defaults to
     ///     ``pointRasteriserThreadsPerGroup`` × 80.
-    ///   - shuffleBatches: Forwarded to ``PackedPointCloudFixtures/pack(positions:colors:pointsPerBatch:lodLevels:coarseVoxelDivisions:shuffleBatches:)``;
+    ///   - shuffleBatches: Forwarded to ``PointCloudPacker/pack(positions:colors:pointsPerBatch:lodLevels:coarseVoxelDivisions:shuffleBatches:)``;
     ///     `true` (the default) applies the inter-wave-contention batch shuffle.
     /// - Returns: The parsed points, packed into a ``PackedPointCloud``.
     public static func load(
@@ -67,7 +67,7 @@ public enum PLYPointCloudLoader {
     ///   - data: Raw bytes of a `.ply` file.
     ///   - pointsPerBatch: Target number of points per packed batch. Defaults to
     ///     ``pointRasteriserThreadsPerGroup`` × 80.
-    ///   - shuffleBatches: Forwarded to ``PackedPointCloudFixtures/pack(positions:colors:pointsPerBatch:lodLevels:coarseVoxelDivisions:shuffleBatches:)``;
+    ///   - shuffleBatches: Forwarded to ``PointCloudPacker/pack(positions:colors:pointsPerBatch:lodLevels:coarseVoxelDivisions:shuffleBatches:)``;
     ///     `true` (the default) applies the inter-wave-contention batch shuffle.
     /// - Returns: The parsed points, packed into a ``PackedPointCloud``.
     public static func parse(
@@ -76,7 +76,7 @@ public enum PLYPointCloudLoader {
         shuffleBatches: Bool = true
     ) throws -> PackedPointCloud {
         let (positions, colors) = try parseArrays(data)
-        return PackedPointCloudFixtures.pack(positions: positions, colors: colors, pointsPerBatch: pointsPerBatch, shuffleBatches: shuffleBatches)
+        return PointCloudPacker.pack(positions: positions, colors: colors, pointsPerBatch: pointsPerBatch, shuffleBatches: shuffleBatches)
     }
 
     /// Parses a PLY into contiguous position/color arrays **without packing** —

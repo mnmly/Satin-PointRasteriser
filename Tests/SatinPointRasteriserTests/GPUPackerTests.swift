@@ -8,7 +8,7 @@ import Testing
 
 /// GPU packer ⇄ CPU packer equivalence.
 ///
-/// The GPU packer is a faithful port of ``PackedPointCloudFixtures/pack(positions:colors:pointsPerBatch:lodLevels:coarseVoxelDivisions:shuffleBatches:)``.
+/// The GPU packer is a faithful port of ``PointCloudPacker/pack(positions:colors:pointsPerBatch:lodLevels:coarseVoxelDivisions:shuffleBatches:)``.
 /// Because the CPU reference now tie-breaks equal Morton keys by original index
 /// (matching the GPU's stable radix sort), the two are expected to be
 /// **bit-identical**: same batch count, same per-batch AABB / numPoints /
@@ -68,7 +68,7 @@ private struct GPUPackerEquivalence {
         context: Context,
         packer: GPUPacker
     ) {
-        let cpu = PackedPointCloudFixtures.pack(
+        let cpu = PointCloudPacker.pack(
             positions: positions, colors: colors,
             pointsPerBatch: pointsPerBatch, lodLevels: lodLevels,
             coarseVoxelDivisions: coarseVoxelDivisions, shuffleBatches: shuffle
@@ -80,11 +80,11 @@ private struct GPUPackerEquivalence {
         )
 
         #expect(cloud.contentGeneration > 0, "GPU pack must bump contentGeneration")
-        #expect(cloud.pointCount == cpu.pointCount)
+        #expect(cloud.residentPointCount == cpu.pointCount)
         #expect(cloud.batchCount == cpu.batchCount)
         #expect(cloud.sourceBoundsMin == cpu.boundsMin)
         #expect(cloud.sourceBoundsMax == cpu.boundsMax)
-        guard cloud.batchCount == cpu.batchCount, cloud.pointCount == cpu.pointCount else { return }
+        guard cloud.batchCount == cpu.batchCount, cloud.residentPointCount == cpu.pointCount else { return }
 
         let n = cpu.pointCount
         // Per-batch records.
@@ -211,7 +211,7 @@ private struct GPUPackerEquivalence {
 
     print("""
     [gpuPackRealPLYEndToEnd] \(url.lastPathComponent)
-      points:  \(cloud.pointCount)  batches: \(cloud.batchCount)
+      points:  \(cloud.residentPointCount)  batches: \(cloud.batchCount)
       parse:   \(String(format: "%.2f", parseSeconds))s
       pack:    \(String(format: "%.3f", packSeconds))s (includes upload + GPU pack + waitUntilCompleted, first call also compiles kernels)
       total:   \(String(format: "%.2f", parseSeconds + packSeconds))s

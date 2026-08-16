@@ -53,7 +53,7 @@ private func renderOffscreen(
     rasteriser.setup()
     configure(rasteriser)
 
-    let cloudData = packed ?? PackedPointCloudFixtures.cubeGrid(pointsPerAxis: pointsPerAxis)
+    let cloudData = packed ?? PointCloudFixtures.cubeGrid(pointsPerAxis: pointsPerAxis)
     let cloud = PointRasteriserPointCloud(context: context, packed: cloudData)
     rasteriser.addPointCloud(cloud)
 
@@ -117,7 +117,7 @@ private func renderOffscreen(
 
     guard let result = renderOffscreen(
         device: device, width: 256, height: 256, pointsPerAxis: 16,
-        configure: { $0.configuration.pointSizeScale = 6 },
+        configure: { $0.configuration.pointSizing = .screenSpace(pixels: 6) },
         placeCamera: { $0.lookAt(target: .zero) }
     ) else {
         Issue.record("failed to encode/read offscreen frame")
@@ -207,7 +207,7 @@ private func twoPlanesCloud(nearSide: Int = 52, farSide: Int = 130) -> PackedPoi
         }
     }
     // Disable batch shuffle so the packing is deterministic for the test.
-    return PackedPointCloudFixtures.pack(positions: positions, colors: colors, shuffleBatches: false)
+    return PointCloudPacker.pack(positions: positions, colors: colors, shuffleBatches: false)
 }
 
 private extension RenderResult {
@@ -234,10 +234,7 @@ private extension RenderResult {
     // CLOD off so both planes render in full and only rejection differs.
     let setup: (PointRasteriser) -> Void = { r in
         r.configuration.enableCLOD = false
-        r.configuration.pointSizeMode = .screenSpace
-        r.configuration.minimumPointSize = 1
-        r.configuration.maximumPointSize = 1
-        r.configuration.pointSizeScale = 1
+        r.configuration.pointSizing = .screenSpace(pixels: 1)
     }
 
     guard let off = renderOffscreen(device: device, width: 256, height: 256, packed: cloud, configure: { r in
@@ -276,7 +273,7 @@ private func sparsePlaneCloud(side: Int = 44) -> PackedPointCloud {
             colors.append([fx, fy, 0.5, 1])
         }
     }
-    return PackedPointCloudFixtures.pack(positions: positions, colors: colors, shuffleBatches: false)
+    return PointCloudPacker.pack(positions: positions, colors: colors, shuffleBatches: false)
 }
 
 @Test func holeFillExpandsCoverageAndAveragesColorAndDepth() {
@@ -290,9 +287,7 @@ private func sparsePlaneCloud(side: Int = 44) -> PackedPointCloud {
     let base: (PointRasteriser) -> Void = { r in
         r.configuration.enableCLOD = false
         r.configuration.enablePointRejection = false
-        r.configuration.minimumPointSize = 1
-        r.configuration.maximumPointSize = 1
-        r.configuration.pointSizeScale = 1
+        r.configuration.pointSizing = .screenSpace(pixels: 1)
     }
 
     guard let off = renderOffscreen(device: device, width: 256, height: 256, packed: cloud, configure: { r in
@@ -363,8 +358,7 @@ private func sparsePlaneCloud(side: Int = 44) -> PackedPointCloud {
     }
     let setup: (PointRasteriser) -> Void = { r in
         r.configuration.renderMode = .nearestPoint
-        r.configuration.pointSizeScale = 5
-        r.configuration.maximumPointSize = 5
+        r.configuration.pointSizing = .screenSpace(pixels: 5)
     }
 
     guard let fast = renderOffscreen(device: device, width: 256, height: 256, pointsPerAxis: 20, use64BitAtomics: true, configure: setup, placeCamera: place),
@@ -408,8 +402,7 @@ private func sparsePlaneCloud(side: Int = 44) -> PackedPointCloud {
         c.lookAt(target: .zero)
     }
     let base: (PointRasteriser) -> Void = { r in
-        r.configuration.pointSizeScale = 6
-        r.configuration.maximumPointSize = 6
+        r.configuration.pointSizing = .screenSpace(pixels: 6)
     }
 
     guard let on = renderOffscreen(device: device, width: 256, height: 256, pointsPerAxis: 24, configure: { r in base(r); r.configuration.enableSimdAggregation = true }, placeCamera: place),
@@ -492,15 +485,15 @@ private func camera(_ context: Context, width: Int, height: Int, position: SIMD3
 @Test func amortizedBudgetCoveringAllPointsMatchesFullSweep() {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
-    let packed = PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 20)
+    let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 20)
 
-    guard let ref = renderOffscreen(device: device, width: 256, height: 256, packed: packed, configure: { $0.configuration.pointSizeScale = 5 }, placeCamera: { $0.lookAt(target: .zero) }) else {
+    guard let ref = renderOffscreen(device: device, width: 256, height: 256, packed: packed, configure: { $0.configuration.pointSizing = .screenSpace(pixels: 5) }, placeCamera: { $0.lookAt(target: .zero) }) else {
         Issue.record("full-sweep reference failed"); return
     }
 
     // Budget larger than the cloud → every sweep completes in one frame.
     let session = RenderSession(device: device, packed: packed, width: 256, height: 256)
-    session.rasteriser.configuration.pointSizeScale = 5
+    session.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     session.rasteriser.configuration.lodPointsPerFrame = packed.pointCount * 2
     let cam = camera(session.context, width: 256, height: 256, position: [0, 0, 2.4])
 
@@ -516,7 +509,7 @@ private func camera(_ context: Context, width: Int, height: Int, position: SIMD3
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     // Bigger cloud → more source batches → the sweep spans several frames.
-    let packed = PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 48)
+    let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 48)
 
     // The camera is fixed throughout; the *selection* changes via lodBias so the
     // stale front (few points) and the completed sweep (all points) are visibly
@@ -525,13 +518,13 @@ private func camera(_ context: Context, width: Int, height: Int, position: SIMD3
     let camPos = SIMD3<Float>(0, 0, 2.4)
 
     // Full-sweep reference: bias 0 (all points).
-    guard let refBig = renderOffscreen(device: device, width: 256, height: 256, packed: packed, configure: { $0.configuration.pointSizeScale = 5; $0.configuration.lodBias = 0 }, placeCamera: { c in c.position = camPos; c.lookAt(target: .zero) }) else {
+    guard let refBig = renderOffscreen(device: device, width: 256, height: 256, packed: packed, configure: { $0.configuration.pointSizing = .screenSpace(pixels: 5); $0.configuration.lodBias = 0 }, placeCamera: { c in c.position = camPos; c.lookAt(target: .zero) }) else {
         Issue.record("reference failed"); return
     }
     let nBig = refBig.lodCount
 
     let session = RenderSession(device: device, packed: packed, width: 256, height: 256)
-    session.rasteriser.configuration.pointSizeScale = 5
+    session.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     // Frame 0: aggressive CLOD (bias −8 → only the coarsest survivors) full-sweeps
     // the initial front set.
     session.rasteriser.configuration.lodBias = -8
@@ -569,14 +562,14 @@ private func camera(_ context: Context, width: Int, height: Int, position: SIMD3
 @Test func restartLODSweepMidSweepStillCompletesCorrectly() {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
-    let packed = PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 22)
+    let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 22)
 
-    guard let ref = renderOffscreen(device: device, width: 256, height: 256, packed: packed, configure: { $0.configuration.pointSizeScale = 5 }, placeCamera: { c in c.position = [0, 0, 3.2]; c.lookAt(target: .zero) }) else {
+    guard let ref = renderOffscreen(device: device, width: 256, height: 256, packed: packed, configure: { $0.configuration.pointSizing = .screenSpace(pixels: 5) }, placeCamera: { c in c.position = [0, 0, 3.2]; c.lookAt(target: .zero) }) else {
         Issue.record("reference failed"); return
     }
 
     let session = RenderSession(device: device, packed: packed, width: 256, height: 256)
-    session.rasteriser.configuration.pointSizeScale = 5
+    session.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     let camA = camera(session.context, width: 256, height: 256, position: [0, 0, 2.4])
     _ = session.frame(camera: camA) // establish front
 
@@ -616,7 +609,7 @@ private func camera(_ context: Context, width: Int, height: Int, position: SIMD3
         positions.append(SIMD3<Float>(f - 0.5, sin(f * 6) * 0.5, cos(f * 6) * 0.5))
         colors.append(SIMD4<Float>(f, 1 - f, 0.5, 1))
     }
-    let packed = PackedPointCloudFixtures.pack(positions: positions, colors: colors, pointsPerBatch: 512)
+    let packed = PointCloudPacker.pack(positions: positions, colors: colors, pointsPerBatch: 512)
     let cloud = PointRasteriserPointCloud(context: context, packed: packed)
     #expect(cloud.batchCount > 1, "fixture must have several batches for a meaningful amortized sweep")
 
@@ -679,12 +672,12 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
 @Test func displacementShiftsRenderedCloud() {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
-    let packed = PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 20)
+    let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 20)
     let cam = { (s: RenderSession) in camera(s.context, width: 256, height: 256, position: [0, 0, 2.4]) }
 
     // Undisplaced baseline.
     let base = RenderSession(device: device, packed: packed, width: 256, height: 256)
-    base.rasteriser.configuration.pointSizeScale = 5
+    base.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     guard let undisplaced = base.frame(camera: cam(base)) else { Issue.record("baseline failed"); return }
 
     // Constant +0.3 world-X displacement → cloud shifts right on screen.
@@ -696,11 +689,11 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     }
     """, "disp-const")
     let s = RenderSession(device: device, packed: packed, width: 256, height: 256)
-    s.rasteriser.configuration.pointSizeScale = 5
+    s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     let disp = DisplacementPass(rasteriser: s.rasteriser, kernelURL: url, live: false)
     guard let displaced = s.frame(camera: cam(s), preEncode: { disp.encode(commandBuffer: $0) }) else { Issue.record("displaced frame failed"); return }
 
-    #expect(s.rasteriser.configuration.applyDisplacement, "DisplacementPass should flip applyDisplacement")
+    #expect(s.rasteriser.isDisplacementActive, "DisplacementPass should claim the displacement slot")
     guard let c0 = undisplaced.coveredCentroid, let c1 = displaced.coveredCentroid else { Issue.record("no coverage"); return }
     #expect(c1.x > c0.x + 5, "displaced centroid x \(c1.x) not sufficiently right of \(c0.x)")
     #expect(abs(c1.y - c0.y) < 6, "displacement unexpectedly moved y (\(c0.y) -> \(c1.y))")
@@ -709,7 +702,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
 @Test func nanDisplacementCullsAllPoints() {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
-    let packed = PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 16)
+    let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 16)
     let url = writeKernel("""
     kernel void computeDisplacement(uint id [[thread_position_in_grid]], SCR_DISPLACEMENT_KERNEL_BUFFERS) {
         RasterBatch batch; uint pointIndex; uint localOffset;
@@ -718,7 +711,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     }
     """, "disp-nan")
     let s = RenderSession(device: device, packed: packed, width: 256, height: 256)
-    s.rasteriser.configuration.pointSizeScale = 5
+    s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     let disp = DisplacementPass(rasteriser: s.rasteriser, kernelURL: url, live: false)
     guard let r = s.frame(camera: camera(s.context, width: 256, height: 256, position: [0, 0, 2.4]), preEncode: { disp.encode(commandBuffer: $0) }) else { Issue.record("frame failed"); return }
     #expect(r.coveredPixelCount == 0, "NaN displacement should cull every point, got \(r.coveredPixelCount)")
@@ -741,8 +734,8 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
 
     // cloudA (4096 pts) is larger than cloudB (1000 pts): a wrong shared
     // totalPoints (B's) would leave cloudA's tail [1000, 4096) unwritten.
-    let cloudA = PointRasteriserPointCloud(context: context, packed: PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 16))
-    let cloudB = PointRasteriserPointCloud(context: context, packed: PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 10))
+    let cloudA = PointRasteriserPointCloud(context: context, packed: PointCloudFixtures.cubeGrid(pointsPerAxis: 16))
+    let cloudB = PointRasteriserPointCloud(context: context, packed: PointCloudFixtures.cubeGrid(pointsPerAxis: 10))
     rasteriser.addPointCloud(cloudA)
     rasteriser.addPointCloud(cloudB)
     #expect(cloudA.totalPoints != cloudB.totalPoints, "clouds must differ in size to expose the info race")
@@ -812,13 +805,13 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
         positions.append(SIMD3<Float>(fx - 0.5, fy - 0.5, fz - 0.5))
         colors.append(SIMD4<Float>(fx, fy, fz, 1))
     }}}
-    let packed = PackedPointCloudFixtures.pack(positions: positions, colors: colors, pointsPerBatch: ppb, shuffleBatches: false)
+    let packed = PointCloudPacker.pack(positions: positions, colors: colors, pointsPerBatch: ppb, shuffleBatches: false)
     #expect(packed.batchCount == 3, "expected 3 source batches, got \(packed.batchCount)")
 
     // Slot pool with 8 slots; fill only the first 3 (leave 5 never-filled).
     let slotCapacity = 8
     let cloud = PointRasteriserPointCloud(context: context, slotCapacity: slotCapacity, pointsPerBatch: ppb, files: packed.files)
-    let slots = cloud.addBatches(
+    let slots = try! cloud.addBatches(
         positionsXYZLow: dataFrom(packed.xyzLow), positionsXYZMed: dataFrom(packed.xyzMed), positionsXYZHigh: dataFrom(packed.xyzHigh),
         colors: dataFrom(packed.colors), levels: Data(packed.levels), batches: packed.batches
     )
@@ -873,12 +866,12 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
 @Test func tintReplaceDiscardAndPassthrough() {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
-    let packed = PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 18)
+    let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 18)
     let place = { (s: RenderSession) in camera(s.context, width: 256, height: 256, position: [0, 0, 2.4]) }
 
     // Untinted baseline.
     let base = RenderSession(device: device, packed: packed, width: 256, height: 256)
-    base.rasteriser.configuration.pointSizeScale = 5
+    base.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     guard let untinted = base.frame(camera: place(base)) else { Issue.record("baseline failed"); return }
 
     func tintRun(_ body: String) -> RenderResult? {
@@ -890,7 +883,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
         }
         """, "tint")
         let s = RenderSession(device: device, packed: packed, width: 256, height: 256)
-        s.rasteriser.configuration.pointSizeScale = 5
+        s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
         let tint = TintPass(rasteriser: s.rasteriser, kernelURL: url, live: false)
         return s.frame(camera: place(s), preEncode: { tint.encode(commandBuffer: $0) })
     }
@@ -915,9 +908,9 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
 @Test func pickReturnsSourceIndexOfPointAtCursor() {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
-    let packed = PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 12)
+    let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 12)
     let s = RenderSession(device: device, packed: packed, width: 256, height: 256)
-    s.rasteriser.configuration.pointSizeScale = 4
+    s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 4)
     let cam = camera(s.context, width: 256, height: 256, position: [0, 0, 2.4])
 
     // Render once so the front LOD set is populated.
@@ -942,14 +935,14 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
 @Test func motionBlurIncreasesCoverageAndOITAlphaInRange() {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
-    let packed = PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 20)
+    let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 20)
 
     // Motion blur: the SAME camera moved between frames yields nonzero screen
     // velocity (prev-VP is keyed per camera identity), so with motionBlur>0 the
     // smear should cover strictly more pixels than without.
     func run(motionBlur: Float) -> Int {
         let s = RenderSession(device: device, packed: packed, width: 256, height: 256)
-        s.rasteriser.configuration.pointSizeScale = 3
+        s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 3)
         s.rasteriser.configuration.enablePointRejection = false
         s.rasteriser.configuration.motionBlur = motionBlur
         s.rasteriser.configuration.motionBlurMaxSpread = 64
@@ -972,11 +965,11 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     }
     """, "tint-oit")
     let s = RenderSession(device: device, packed: packed, width: 256, height: 256)
-    s.rasteriser.configuration.pointSizeScale = 3
+    s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 3)
     let tint = TintPass(rasteriser: s.rasteriser, kernelURL: url, live: false)
     tint.alphaIsCoverage = true
     guard let r = s.frame(camera: camera(s.context, width: 256, height: 256, position: [0, 0, 2.4]), preEncode: { tint.encode(commandBuffer: $0) }) else { Issue.record("oit frame failed"); return }
-    #expect(s.rasteriser.configuration.tintAlphaIsCoverage, "alphaIsCoverage should flip the config")
+    #expect(s.rasteriser.isTintAlphaCoverage, "alphaIsCoverage should carry with the tint slot claim")
     #expect(r.coveredPixelCount > 0, "OIT produced no coverage")
     // Weighted-blended OIT (α = 1 − e^(−Σα)): thin coverage resolves to a partial
     // alpha. Assert at least one covered pixel is strictly translucent (0<α<255).
@@ -994,7 +987,7 @@ private func dataFrom<T>(_ arr: [T]) -> Data { arr.withUnsafeBytes { Data($0) } 
 private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlots: Int = 0) -> PointRasteriserPointCloud {
     let ppb = Int(packed.batches.map(\.numPoints).max() ?? 1)
     let cloud = PointRasteriserPointCloud(context: context, slotCapacity: packed.batchCount + extraSlots, pointsPerBatch: ppb, files: packed.files)
-    cloud.addBatches(
+    try! cloud.addBatches(
         positionsXYZLow: dataFrom(packed.xyzLow), positionsXYZMed: dataFrom(packed.xyzMed), positionsXYZHigh: dataFrom(packed.xyzHigh),
         colors: dataFrom(packed.colors), levels: Data(packed.levels), batches: packed.batches
     )
@@ -1007,8 +1000,8 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
     // Dither off: the CLOD keep-test hashes the point index, which differs between
     // contiguous (wholesale) and slot-rebased (pool) layouts. With dither the
     // per-point 0.5 constant makes selection index-independent → identical set.
-    let packed = PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 22)
-    let cfg: (PointRasteriser) -> Void = { r in r.configuration.pointSizeScale = 5; r.configuration.enableLODDither = false }
+    let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 22)
+    let cfg: (PointRasteriser) -> Void = { r in r.configuration.pointSizing = .screenSpace(pixels: 5); r.configuration.enableLODDither = false }
 
     let wholesale = RenderSession(device: device, packed: packed, width: 256, height: 256)
     cfg(wholesale.rasteriser)
@@ -1029,15 +1022,15 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
 @Test func removeBatchesRemovesTheirPointsFromNextRender() {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
-    let packed = PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 40) // several batches
+    let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 40) // several batches
     var slots: [Int] = []
     let s = RenderSession(device: device, width: 256, height: 256) { ctx in
         let ppb = Int(packed.batches.map(\.numPoints).max() ?? 1)
         let c = PointRasteriserPointCloud(context: ctx, slotCapacity: packed.batchCount, pointsPerBatch: ppb, files: packed.files)
-        slots = c.addBatches(positionsXYZLow: dataFrom(packed.xyzLow), positionsXYZMed: dataFrom(packed.xyzMed), positionsXYZHigh: dataFrom(packed.xyzHigh), colors: dataFrom(packed.colors), levels: Data(packed.levels), batches: packed.batches)
+        slots = try! c.addBatches(positionsXYZLow: dataFrom(packed.xyzLow), positionsXYZMed: dataFrom(packed.xyzMed), positionsXYZHigh: dataFrom(packed.xyzHigh), colors: dataFrom(packed.colors), levels: Data(packed.levels), batches: packed.batches)
         return c
     }
-    s.rasteriser.configuration.pointSizeScale = 4
+    s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 4)
     s.rasteriser.configuration.enableLODDither = false
     let cam = camera(s.context, width: 256, height: 256, position: [0, 0, 2.4])
 
@@ -1060,15 +1053,15 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
     let s = RenderSession(device: device, width: 256, height: 256) { ctx in
         PointRasteriserPointCloud(context: ctx, slotCapacity: 64, pointsPerBatch: 2048, files: [RasterFile()])
     }
-    s.rasteriser.configuration.pointSizeScale = 5
+    s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     let cam = camera(s.context, width: 256, height: 256, position: [0, 0, 2.4])
     guard let empty = s.frame(camera: cam) else { Issue.record("empty render failed"); return }
     #expect(s.cloud.residentBatchCount == 0 && s.cloud.residentPointCount == 0)
     #expect(empty.lodCount == 0 && empty.coveredPixelCount == 0, "empty pool should render nothing")
 
     // Populate a few scattered slots; the still-empty slots must stay inert.
-    let packed = PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 12)
-    s.cloud.addBatches(positionsXYZLow: dataFrom(packed.xyzLow), positionsXYZMed: dataFrom(packed.xyzMed), positionsXYZHigh: dataFrom(packed.xyzHigh), colors: dataFrom(packed.colors), levels: Data(packed.levels), batches: packed.batches)
+    let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 12)
+    try! s.cloud.addBatches(positionsXYZLow: dataFrom(packed.xyzLow), positionsXYZMed: dataFrom(packed.xyzMed), positionsXYZHigh: dataFrom(packed.xyzHigh), colors: dataFrom(packed.colors), levels: Data(packed.levels), batches: packed.batches)
     guard let populated = s.frame(camera: cam) else { Issue.record("populated render failed"); return }
     #expect(populated.lodCount > 0 && populated.lodCount <= packed.pointCount, "lodCount \(populated.lodCount)")
     #expect(populated.coveredPixelCount > 0)
@@ -1077,7 +1070,7 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
 @Test func addBatchesMidAmortizedSweepJoinsALaterSweepWithoutPartial() {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
-    let packed = PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 48) // 11 batches
+    let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 48) // 11 batches
     let half = packed.batchCount / 2
 
     // Split the packed batches into two groups by pack-order point range so each
@@ -1089,7 +1082,7 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
         let ppb = Int(packed.batches.map(\.numPoints).max() ?? 1)
         return PointRasteriserPointCloud(context: ctx, slotCapacity: packed.batchCount, pointsPerBatch: ppb, files: packed.files)
     }
-    s.rasteriser.configuration.pointSizeScale = 4
+    s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 4)
     s.rasteriser.configuration.enableLODDither = false
     let cam = camera(s.context, width: 256, height: 256, position: [0, 0, 2.4])
 
@@ -1097,14 +1090,14 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
     let co = dataFrom(packed.colors), le = Data(packed.levels)
 
     // Add group A, full-sweep once to establish the front set (count Na).
-    s.cloud.addBatches(positionsXYZLow: lo, positionsXYZMed: me, positionsXYZHigh: hi, colors: co, levels: le, batches: groupA)
+    try! s.cloud.addBatches(positionsXYZLow: lo, positionsXYZMed: me, positionsXYZHigh: hi, colors: co, levels: le, batches: groupA)
     _ = s.frame(camera: cam)
     let na = s.cloud.lodCount
     #expect(na > 0)
 
     // Enable amortization, add group B mid-life; step frames until group B joins.
     s.rasteriser.configuration.lodPointsPerFrame = max(1, packed.pointCount / 4)
-    s.cloud.addBatches(positionsXYZLow: lo, positionsXYZMed: me, positionsXYZHigh: hi, colors: co, levels: le, batches: groupB)
+    try! s.cloud.addBatches(positionsXYZLow: lo, positionsXYZMed: me, positionsXYZHigh: hi, colors: co, levels: le, batches: groupB)
     let nbExpected = s.cloud.residentPointCount // after both groups (dither off → all survive-ish)
 
     var reachedFull = false
@@ -1126,12 +1119,12 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
 @Test func lodCapacityBelowSelectionOverflowsAndClampsExactly() {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
-    let packed = PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 24) // 13824 points
+    let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 24) // 13824 points
     let place = { (s: RenderSession) in camera(s.context, width: 256, height: 256, position: [0, 0, 2.4]) }
 
     // Unrestricted (default capacity = full source count): no overflow, full selection.
     let full = RenderSession(device: device, packed: packed, width: 256, height: 256)
-    full.rasteriser.configuration.pointSizeScale = 5
+    full.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     guard let fullR = full.frame(camera: place(full)) else { Issue.record("full render failed"); return }
     #expect(full.cloud.lodOverflow == 0, "default capacity should never overflow (got \(full.cloud.lodOverflow))")
     #expect(full.cloud.lodOverflowed == false)
@@ -1143,7 +1136,7 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
     let restricted = RenderSession(device: device, width: 256, height: 256) {
         PointRasteriserPointCloud(context: $0, packed: packed, lodCapacity: cap)
     }
-    restricted.rasteriser.configuration.pointSizeScale = 5
+    restricted.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     guard let restrictedR = restricted.frame(camera: place(restricted)) else { Issue.record("restricted render failed"); return }
     #expect(restricted.cloud.lodOverflowed, "capacity below selection should overflow")
     #expect(restricted.cloud.lodOverflow > 0)
@@ -1201,9 +1194,9 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
 @Test func lodSelectSkipsWhenNothingChangesAndRendersBitIdentically() {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
-    let packed = PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 20)
+    let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 20)
     let s = RenderSession(device: device, packed: packed, width: 256, height: 256)
-    s.rasteriser.configuration.pointSizeScale = 5
+    s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     let cam = camera(s.context, width: 256, height: 256, position: [1, 0.6, 2.2])
 
     // Frame 1: first select runs (no front data yet).
@@ -1223,8 +1216,8 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
 @Test func lodSelectReRunsOnCameraMove() {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
-    let s = RenderSession(device: device, packed: PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 18), width: 256, height: 256)
-    s.rasteriser.configuration.pointSizeScale = 5
+    let s = RenderSession(device: device, packed: PointCloudFixtures.cubeGrid(pointsPerAxis: 18), width: 256, height: 256)
+    s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     let cam = camera(s.context, width: 256, height: 256, position: [0, 0, 2.4])
     _ = s.frame(camera: cam)                                   // run
     _ = s.frame(camera: cam)
@@ -1237,8 +1230,8 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
 @Test func lodSelectReRunsOnEachSelectionAffectingConfigToggle() {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
-    let s = RenderSession(device: device, packed: PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 18), width: 256, height: 256)
-    s.rasteriser.configuration.pointSizeScale = 5
+    let s = RenderSession(device: device, packed: PointCloudFixtures.cubeGrid(pointsPerAxis: 18), width: 256, height: 256)
+    s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     let cam = camera(s.context, width: 256, height: 256, position: [0, 0, 2.4])
 
     func settleThenToggle(_ mutate: (inout PointRasteriserConfiguration) -> Void, _ name: String) {
@@ -1255,7 +1248,7 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
     // A NON-selection config (point size is raster-side) must NOT invalidate.
     _ = s.frame(camera: cam); _ = s.frame(camera: cam)
     #expect(s.rasteriser.lodSelectSkippedLastFrame == 1)
-    var cfg = s.rasteriser.configuration; cfg.pointSizeScale = 9; s.rasteriser.configuration = cfg
+    var cfg = s.rasteriser.configuration; cfg.pointSizing = .screenSpace(pixels: 9); s.rasteriser.configuration = cfg
     _ = s.frame(camera: cam)
     #expect(s.rasteriser.lodSelectSkippedLastFrame == 1, "point size is raster-side and must not re-run select")
 }
@@ -1263,17 +1256,17 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
 @Test func lodSelectReRunsOnCloudMutationAndWorldTransform() {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
-    let packed = PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 16)
+    let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 16)
     let ppb = Int(packed.batches.map(\.numPoints).max() ?? 1)
     var extraLo = Data(), extraMe = Data(), extraHi = Data(), extraCo = Data(), extraLe = Data()
     let s = RenderSession(device: device, width: 256, height: 256) { ctx in
         let c = PointRasteriserPointCloud(context: ctx, slotCapacity: packed.batchCount + 4, pointsPerBatch: ppb, files: packed.files)
-        c.addBatches(positionsXYZLow: dataFrom(packed.xyzLow), positionsXYZMed: dataFrom(packed.xyzMed), positionsXYZHigh: dataFrom(packed.xyzHigh), colors: dataFrom(packed.colors), levels: Data(packed.levels), batches: packed.batches)
+        try! c.addBatches(positionsXYZLow: dataFrom(packed.xyzLow), positionsXYZMed: dataFrom(packed.xyzMed), positionsXYZHigh: dataFrom(packed.xyzHigh), colors: dataFrom(packed.colors), levels: Data(packed.levels), batches: packed.batches)
         // Keep a copy so we can add another batch mid-test.
         extraLo = dataFrom(packed.xyzLow); extraMe = dataFrom(packed.xyzMed); extraHi = dataFrom(packed.xyzHigh); extraCo = dataFrom(packed.colors); extraLe = Data(packed.levels)
         return c
     }
-    s.rasteriser.configuration.pointSizeScale = 5
+    s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     let cam = camera(s.context, width: 256, height: 256, position: [0, 0, 2.4])
     _ = s.frame(camera: cam); _ = s.frame(camera: cam)
     #expect(s.rasteriser.lodSelectSkippedLastFrame == 1, "settled")
@@ -1319,7 +1312,7 @@ private func tiltedWhiteGridCloud(side: Int = 40, tilt: Float = 0.35, span: Floa
             colors.append([0.95, 0.95, 0.95, 1])
         }
     }
-    return PackedPointCloudFixtures.pack(positions: positions, colors: colors, shuffleBatches: false)
+    return PointCloudPacker.pack(positions: positions, colors: colors, shuffleBatches: false)
 }
 
 private extension RenderResult {
@@ -1366,11 +1359,10 @@ private func dumpPNG(_ r: RenderResult, to url: URL) -> Bool {
     let base: (PointRasteriser) -> Void = { r in
         r.configuration.enableCLOD = false
         r.configuration.holeFillIterations = 0
-        r.configuration.pointSizeMode = .screenSpace
-        // Screen-space sizing takes the on-screen px diameter straight from
-        // `pointSizeScale` and ignores Min/Max (see `pointFootprintRadius`), so
-        // the large splat this test needs has to come from Scale.
-        r.configuration.pointSizeScale = 40
+        // Screen-space sizing IS the on-screen px diameter (no Min/Max band —
+        // see `pointFootprintRadius`), so the large splat this test needs comes
+        // straight from the case's `pixels`.
+        r.configuration.pointSizing = .screenSpace(pixels: 40)
     }
 
     guard let off = renderOffscreen(device: device, width: 512, height: 512, packed: cloud, configure: { r in
@@ -1419,10 +1411,7 @@ private func dumpPNG(_ r: RenderResult, to url: URL) -> Bool {
     let setup: (PointRasteriser) -> Void = { r in
         r.configuration.enableCLOD = false
         r.configuration.holeFillIterations = 0
-        r.configuration.pointSizeMode = .screenSpace
-        r.configuration.minimumPointSize = 1
-        r.configuration.maximumPointSize = 1
-        r.configuration.pointSizeScale = 1
+        r.configuration.pointSizing = .screenSpace(pixels: 1)
         // Default depthTolerance 0.01: planes at z=+0.25 / z=-0.5 are separated
         // far beyond it, so the same-surface skip must not exempt the leak.
     }
@@ -1447,7 +1436,7 @@ private func dumpPNG(_ r: RenderResult, to url: URL) -> Bool {
 // MARK: - Analytic per-point edge antialiasing
 
 private func singlePointCloud(color: SIMD4<Float> = [1, 1, 1, 1]) -> PackedPointCloud {
-    PackedPointCloudFixtures.pack(positions: [[0, 0, 0]], colors: [color], shuffleBatches: false)
+    PointCloudPacker.pack(positions: [[0, 0, 0]], colors: [color], shuffleBatches: false)
 }
 
 /// Composite the resolved (straight-alpha) output over a dark background and
@@ -1488,8 +1477,7 @@ private func dumpCompositedPNG(_ r: RenderResult, named name: String) {
     func render(_ aa: Bool) -> RenderResult? {
         renderOffscreen(device: device, width: 128, height: 128, packed: cloud, configure: { r in
             r.configuration.enableCLOD = false
-            r.configuration.pointSizeMode = .screenSpace
-            r.configuration.pointSizeScale = 40 // radius clamps to 16 → ~33px disc
+            r.configuration.pointSizing = .screenSpace(pixels: 40) // radius clamps to 16 → ~33px disc
             r.configuration.pointEdgeAntialiasing = aa
         }, placeCamera: { $0.lookAt(target: .zero) })
     }

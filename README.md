@@ -79,12 +79,11 @@ scene.add(rasteriser)
 
 let cloud = PointRasteriserPointCloud(
     context: context,
-    packed: PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 64)
+    packed: PointCloudFixtures.cubeGrid(pointsPerAxis: 64)
 )
 rasteriser.addPointCloud(cloud)
 
-rasteriser.configuration.pointSizeScale = 5
-rasteriser.configuration.maximumPointSize = 6
+rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
 
 // Per resize:
 rasteriser.resize(size: size, scaleFactor: scaleFactor)
@@ -179,7 +178,7 @@ are unchanged. Known signature deltas for host apps (e.g. WABF):
   factory), then call `replacePackedPointCloud(...)` on reload. Both replace overloads
   (`_ packed:` and `packer:queue:positions:colors:count:`) match the old shapes and are
   identity-stable in place (the GPU overload adds a defaulted `shuffle:`); wholesale
-  clouds only — slot pools use `addBatches`/`removeBatches`.
+  clouds only — slot pools use `addBatches` (now `throws(SlotPoolError)`) / `removeBatches`.
 - `GPUPacker(context:)` → `GPUPacker(device:)`.
 - `draw(renderPassDescriptor:commandBuffer:viewport:)` matches the old signature.
 - A resizing replace resets displacement/tint buffers to fresh zeroed storage.

@@ -63,14 +63,44 @@ public enum StreamingResidencyState: Equatable, Sendable {
     case settled(StreamingResidencyCoverage)
 }
 
+/// A non-fatal condition raised by a single ``StreamingAdapter/pump()``.
+///
+/// Both cases mean "a decoded chunk did not reach the slot pool this tick", and
+/// both name the numbers you need to fix it. Read them from
+/// ``StreamingAdapter/notices``, which is **per-tick** — see that property for
+/// the latching rules.
+public enum StreamingNotice: Equatable, Sendable, CustomStringConvertible {
+    /// Every slot is occupied and nothing was evicted this tick, so the chunk at
+    /// the head of the backlog could not be placed. It stays queued and is
+    /// retried on a later tick. Raise the cloud's `slotCapacity` or lower
+    /// ``StreamingAdapter/setBudget(bytes:)``.
+    case slotPoolFull(capacity: Int)
+    /// A single chunk needs more slots than the pool has **in total**, so no
+    /// amount of eviction can ever place it: the chunk is **dropped**, not
+    /// retried. A pure misconfiguration (pool sized below one chunk); the
+    /// latched ``StreamingAdapter/hasEverDroppedOversizedChunk`` records it
+    /// because this notice can otherwise flash past in one frame.
+    case chunkExceedsPoolCapacity(needed: Int, capacity: Int)
+
+    public var description: String {
+        switch self {
+        case let .slotPoolFull(capacity):
+            "slot pool full (capacity \(capacity)); raise slotCapacity or lower the budget"
+        case let .chunkExceedsPoolCapacity(needed, capacity):
+            "chunk needs \(needed) slots but pool capacity is \(capacity); raise slotCapacity"
+        }
+    }
+}
+
 /// An immutable, `Sendable` snapshot of the adapter's residency + decode
 /// telemetry, replacing the pile of individually-read properties.
 ///
 /// Every field is a copy taken at snapshot time; the struct holds no reference
 /// to the adapter. Like the individual telemetry properties it is sourced from,
 /// it **must be read on the same thread that calls ``StreamingAdapter/pump()``**
-/// (see the "Telemetry (read on the main thread)" MARK in ``StreamingAdapter``)
-/// — the underlying counters are mutated by `pump()` without synchronization.
+/// (see the threading section of ``StreamingAdapter``'s doc comment) — the
+/// underlying counters are mutated by `pump()` without synchronization. Being
+/// `Sendable`, a snapshot is the safe way to hand those values to another thread.
 public struct StreamingResidencyTelemetry: Sendable {
     /// Typed settle state (``StreamingAdapter/residencyState``).
     public var state: StreamingResidencyState
@@ -100,10 +130,16 @@ public struct StreamingResidencyTelemetry: Sendable {
     public var totalPendingDroppedByEviction: Int
     /// Ticks on which a pending chunk could not upload (slot pool full).
     public var starvedTickCount: Int
-    /// Non-fatal notice from the most recent pump (e.g. "slot pool full"), if any.
-    public var lastError: String?
+    /// Non-fatal notices raised by the most recent pump (``StreamingAdapter/notices``).
+    /// Empty on a clean tick — **not** a lifetime log.
+    public var notices: [StreamingNotice]
+    /// Latched counterpart to ``StreamingNotice/chunkExceedsPoolCapacity(needed:capacity:)``
+    /// (``StreamingAdapter/hasEverDroppedOversizedChunk``).
+    public var hasEverDroppedOversizedChunk: Bool
 
-    public init(
+    /// Only ``StreamingAdapter`` produces snapshots; a consumer reads
+    /// ``StreamingAdapter/telemetry`` or combines snapshots with ``merged(_:)``.
+    init(
         state: StreamingResidencyState,
         poolCapacity: Int,
         freeSlots: Int,
@@ -118,7 +154,8 @@ public struct StreamingResidencyTelemetry: Sendable {
         totalChunksEvicted: Int,
         totalPendingDroppedByEviction: Int,
         starvedTickCount: Int,
-        lastError: String?
+        notices: [StreamingNotice],
+        hasEverDroppedOversizedChunk: Bool
     ) {
         self.state = state
         self.poolCapacity = poolCapacity
@@ -134,12 +171,174 @@ public struct StreamingResidencyTelemetry: Sendable {
         self.totalChunksEvicted = totalChunksEvicted
         self.totalPendingDroppedByEviction = totalPendingDroppedByEviction
         self.starvedTickCount = starvedTickCount
-        self.lastError = lastError
+        self.notices = notices
+        self.hasEverDroppedOversizedChunk = hasEverDroppedOversizedChunk
+    }
+
+    /// Combine one snapshot per adapter into a single scene-wide snapshot — the
+    /// shape a HUD wants when several COPC files stream side by side, each with
+    /// its own source, pool and adapter.
+    ///
+    /// Per-field rule, chosen so each merged number keeps the meaning it had for
+    /// one adapter:
+    /// * **Summed** (they are counts of disjoint things): ``poolCapacity``,
+    ///   ``freeSlots``, ``residentChunks``, ``residentPoints``,
+    ///   ``pinnedResidentChunks``, ``pendingUploadCount``, ``decodeInFlight``,
+    ///   ``decodePendingRequests``, ``decodedPointsPerSecond``,
+    ///   ``totalChunksUploaded``, ``totalChunksEvicted``,
+    ///   ``totalPendingDroppedByEviction``, ``starvedTickCount``.
+    /// * **OR'd**: ``hasEverDroppedOversizedChunk``, and each clamp flag inside
+    ///   ``state``.
+    /// * **Concatenated, de-duplicated, order-preserving**: ``notices`` (a HUD
+    ///   showing one line takes `.first`).
+    /// * ``state`` is the **weakest** member state — the scene is only settled
+    ///   once every adapter is, and is `.full` only if none is clamped. A single
+    ///   `.streaming` adapter makes the merged state `.streaming`.
+    ///
+    /// An empty input merges to an all-zero, `.settled(.full)` snapshot: nothing
+    /// is streaming, so nothing is outstanding.
+    public static func merged(_ snapshots: [StreamingResidencyTelemetry]) -> StreamingResidencyTelemetry {
+        var out = StreamingResidencyTelemetry(
+            state: .settled(.full),
+            poolCapacity: 0, freeSlots: 0, residentChunks: 0, residentPoints: 0,
+            pinnedResidentChunks: 0, pendingUploadCount: 0, decodeInFlight: 0,
+            decodePendingRequests: 0, decodedPointsPerSecond: 0,
+            totalChunksUploaded: 0, totalChunksEvicted: 0,
+            totalPendingDroppedByEviction: 0, starvedTickCount: 0,
+            notices: [], hasEverDroppedOversizedChunk: false
+        )
+        var anyStreaming = false
+        var byBudget = false
+        var byPool = false
+        for s in snapshots {
+            out.poolCapacity += s.poolCapacity
+            out.freeSlots += s.freeSlots
+            out.residentChunks += s.residentChunks
+            out.residentPoints += s.residentPoints
+            out.pinnedResidentChunks += s.pinnedResidentChunks
+            out.pendingUploadCount += s.pendingUploadCount
+            out.decodeInFlight += s.decodeInFlight
+            out.decodePendingRequests += s.decodePendingRequests
+            out.decodedPointsPerSecond += s.decodedPointsPerSecond
+            out.totalChunksUploaded += s.totalChunksUploaded
+            out.totalChunksEvicted += s.totalChunksEvicted
+            out.totalPendingDroppedByEviction += s.totalPendingDroppedByEviction
+            out.starvedTickCount += s.starvedTickCount
+            out.hasEverDroppedOversizedChunk = out.hasEverDroppedOversizedChunk || s.hasEverDroppedOversizedChunk
+            for notice in s.notices where !out.notices.contains(notice) { out.notices.append(notice) }
+            switch s.state {
+            case .streaming:
+                anyStreaming = true
+            case .settled(.full):
+                break
+            case let .settled(.clamped(b, p)):
+                byBudget = byBudget || b
+                byPool = byPool || p
+            }
+        }
+        if anyStreaming {
+            out.state = .streaming
+        } else if byBudget || byPool {
+            out.state = .settled(.clamped(byBudget: byBudget, byPool: byPool))
+        }
+        return out
+    }
+}
+
+/// One renderer camera plus the viewport it draws into — the adapter's input
+/// unit for a residency target.
+///
+/// Deliberately **not** SwiftPDAL's ``SwiftPDAL/StreamingCameraView``: that is
+/// the streaming layer's already-projected form (world position, view-projection
+/// matrix, pixel scale), and deriving it from a Satin `Camera` + drawable size is
+/// exactly the work this adapter exists to do (see
+/// ``PointRasteriserStreamingProjection``). Pass renderer state here; pass
+/// `StreamingCameraView` straight to the source if you have already done the
+/// projection math yourself.
+///
+/// Not `Sendable` — `Camera` is a mutable Satin object, and the adapter is
+/// single-threaded anyway (see ``StreamingAdapter``).
+public struct StreamingView {
+    /// The camera whose frustum and position score the wanted set.
+    public let camera: Camera
+    /// Drawable size in pixels; only `y` (height) feeds the pixel scale.
+    public let viewport: SIMD2<Float>
+
+    public init(camera: Camera, viewport: SIMD2<Float>) {
+        self.camera = camera
+        self.viewport = viewport
+    }
+}
+
+/// A decoded, packed chunk on its way from the streaming source into the slot
+/// pool — SwiftPDAL's ``SwiftPDAL/ResidentChunk`` under this target's own name,
+/// so a ``StreamingAdapter/chunkTransform`` reads in adapter vocabulary. Same
+/// type, no conversion.
+public typealias StreamingChunk = ResidentChunk
+
+public extension RasterBatch {
+    /// Reinterpret a streaming batch as the renderer's batch (the two structs are
+    /// laid out identically by design; see ``SwiftPDAL/StreamingRasterBatch``).
+    /// The `padding3…6` LOD prefix counts are carried across.
+    init(_ s: StreamingRasterBatch) {
+        self.init(
+            min: SIMD3<Float>(s.minX, s.minY, s.minZ),
+            max: SIMD3<Float>(s.maxX, s.maxY, s.maxZ),
+            numPoints: s.numPoints,
+            firstPoint: s.firstPoint,
+            fileIndex: s.fileIndex
+        )
+        state = s.state
+        lodCum01 = s.padding3
+        lodCum23 = s.padding4
+        lodCum45 = s.padding5
+        lodCum67 = s.padding6
+        padding7 = s.padding7
+        padding8 = s.padding8
+    }
+}
+
+public extension StreamingRasterBatch {
+    /// Inverse of ``SatinPointRasteriser/RasterBatch/init(_:)`` — needed when a
+    /// ``StreamingAdapter/chunkTransform`` re-packs a chunk with the core
+    /// library's packer (which emits `RasterBatch`) and must hand back a
+    /// ``StreamingChunk``.
+    init(_ b: RasterBatch) {
+        self.init(
+            state: b.state,
+            min: SIMD3<Float>(b.minX, b.minY, b.minZ),
+            max: SIMD3<Float>(b.maxX, b.maxY, b.maxZ),
+            numPoints: b.numPoints,
+            firstPoint: b.firstPoint,
+            fileIndex: b.fileIndex
+        )
+        padding3 = b.lodCum01
+        padding4 = b.lodCum23
+        padding5 = b.lodCum45
+        padding6 = b.lodCum67
+        padding7 = b.padding7
+        padding8 = b.padding8
     }
 }
 
 /// Bridges a SwiftPDAL `StreamingPointCloudSource` to a
 /// `PointRasteriserPointCloud` slot pool.
+///
+/// ### Threading — single-threaded by contract, not by isolation
+/// `StreamingAdapter` is **not** thread-safe and carries no actor isolation on
+/// purpose: ``update(camera:viewport:)`` is designed to be called from whatever
+/// thread owns the frame, which for a host driving Metal off a `CVDisplayLink`
+/// or `MTKViewDelegate` is the render thread, not the main actor. Annotating it
+/// `@MainActor` would force such a host into a hop on the hottest path.
+///
+/// The contract instead: **one thread owns an adapter instance.** Every call
+/// (``submit(camera:viewport:)``, ``pump()``, ``close()``, the tuning knobs) and
+/// every telemetry read (``telemetry``, ``notices``, ``residencyState``, the
+/// individual counters) must happen on that one thread — none of the state is
+/// synchronized, and `pump()` mutates all of it. ``chunkTransform`` is invoked
+/// on that same thread, inside `pump()`. Different adapters may be owned by
+/// different threads. Snapshot with ``telemetry`` (it is `Sendable`) to hand
+/// values to another thread.
 ///
 /// The renderer package stays free of PDAL/lazperf; this adapter is the glue
 /// layer where the streaming driver and the GPU residency pool meet.
@@ -204,11 +403,11 @@ public final class StreamingAdapter {
     /// `Int.max` defers entirely to ``maxChunkUploadsPerTick``.
     public var maxUploadBytesPerTick: Int = 4 * 1024 * 1024
 
-    // MARK: - Telemetry (read on the main thread)
+    // MARK: - Telemetry (read on the pump thread)
 
     /// Chunks currently resident in the slot pool.
     public private(set) var residentChunks: Int = 0
-    /// Sum of points across resident chunks (mirrors `cloud.pointCount`).
+    /// Sum of points across resident chunks (mirrors `cloud.residentPointCount`).
     public private(set) var residentPoints: Int = 0
     /// Resident chunks at depth ≤ ``coarsePinnedDepth`` — the source-pinned
     /// guaranteed-coverage set (only meaningful when the mirror value is set).
@@ -249,11 +448,53 @@ public final class StreamingAdapter {
     /// monotonic ``SwiftPDAL/StreamingDecodeStats/decodedPoints``).
     public private(set) var decodedPointsPerSecond: Double = 0
 
-    /// Non-fatal notice raised by the **most recent** ``pump()`` (e.g. "slot pool
-    /// full"), or `nil` if that tick was clean. Cleared at the top of every
-    /// `pump()` and by ``close()`` so a one-off squeeze can't pin a stale string
-    /// on a per-frame HUD forever.
-    public private(set) var lastError: String?
+    /// Non-fatal notices raised by the **most recent** ``pump()``, empty if that
+    /// tick was clean. Cleared at the top of every `pump()` and by ``close()``,
+    /// so a one-off squeeze can't pin a stale warning on a per-frame HUD forever
+    /// — read it as "what happened on the last tick", never as a lifetime log.
+    /// Distinct notices from one tick are collected in the order they occurred;
+    /// duplicates are collapsed.
+    ///
+    /// For the lifetime view, use ``starvedTickCount`` (cumulative) and
+    /// ``hasEverDroppedOversizedChunk`` (latched).
+    public private(set) var notices: [StreamingNotice] = []
+
+    /// Latched: `true` once any chunk has been **dropped** for needing more slots
+    /// than the whole pool holds (``StreamingNotice/chunkExceedsPoolCapacity(needed:capacity:)``).
+    ///
+    /// The per-tick notice exists for that case too, but it can flash past in a
+    /// single frame and never recur once the source stops offering the node —
+    /// leaving a permanently under-covered scene with nothing on the HUD to
+    /// explain it. Unlike ``notices`` this never clears (not even on ``close()``):
+    /// it records a misconfiguration of the pool, which closing does not fix.
+    public private(set) var hasEverDroppedOversizedChunk: Bool = false
+
+    /// Called on each decoded chunk just before its batches are uploaded,
+    /// returning the chunk to upload in its place — or `nil` to **drop** it.
+    ///
+    /// This is the seam for out-of-core per-chunk processing (recolour, filter,
+    /// decimate, displace) without forking the adapter. The returned chunk is
+    /// what actually reaches the pool, so it may differ from the input in:
+    /// * **blob contents** — recolour or move points in place;
+    /// * **point count and batch layout** — a decimating transform returns fewer
+    ///   points with rewritten `batches` (each batch's `firstPoint`/`numPoints`
+    ///   index into the *returned* blobs). Slot demand, the free-slot check and
+    ///   the per-tick byte budget are all measured **after** the transform, so a
+    ///   transform that halves a chunk really does halve its cost here.
+    ///
+    /// Dropping (`nil`) uploads nothing and consumes no slot; the chunk is
+    /// discarded rather than retried, and ``isCaughtUp`` still settles normally.
+    ///
+    /// Residency bookkeeping keys on the **original** chunk's `id` regardless of
+    /// what the transform returns, so the source's later eviction of that node
+    /// still frees the right slots — a transform is free to leave `id` alone.
+    ///
+    /// - Important: runs on the pump thread, inline in ``update(camera:viewport:)``
+    ///   / ``pump()``, once per chunk. Keep it fast or the frame hitches; heavy
+    ///   work (a GPU graph evaluation, a re-pack) belongs on your own queue,
+    ///   feeding results back through a cheap lookup here. The number of chunks
+    ///   passed to it per tick is bounded by ``maxChunkUploadsPerTick``.
+    public var chunkTransform: ((StreamingChunk) -> StreamingChunk?)?
 
     private var lastDecodedPoints: UInt64 = 0
     /// Monotonic timestamp (`CACurrentMediaTime`) of the last decode-rate sample.
@@ -293,6 +534,13 @@ public final class StreamingAdapter {
         pump()
     }
 
+    /// Multi-view per-frame tick — ``submit(views:)`` then ``pump()``, the
+    /// counterpart of ``update(camera:viewport:)`` for a multi-projection frame.
+    public func update(views: [StreamingView]) {
+        submit(views: views)
+        pump()
+    }
+
     /// Build a ``SwiftPDAL/StreamingCameraView`` from a renderer camera + drawable
     /// size and submit it as the residency target (single-view). Split out of
     /// ``update(camera:viewport:)`` so a caller can drive the target and the
@@ -307,8 +555,8 @@ public final class StreamingAdapter {
     /// best-placed view needs. Size the budget to hold the union;
     /// ``residencyBudgetLimited`` reports when it doesn't. See
     /// ``SwiftPDAL/StreamingPointCloudSource/submit(views:)``.
-    public func submit(cameras: [(camera: Camera, viewport: SIMD2<Float>)]) {
-        source.submit(views: cameras.map { cameraView($0.camera, viewport: $0.viewport) })
+    public func submit(views: [StreamingView]) {
+        source.submit(views: views.map { cameraView($0.camera, viewport: $0.viewport) })
     }
 
     private func cameraView(_ camera: Camera, viewport: SIMD2<Float>) -> StreamingCameraView {
@@ -386,7 +634,8 @@ public final class StreamingAdapter {
     /// A single `Sendable` snapshot of the current residency + decode telemetry,
     /// replacing ad-hoc string-formatting of the individual properties. Same
     /// threading rule as those properties: read on the thread that calls
-    /// ``pump()`` (see the "Telemetry (read on the main thread)" MARK).
+    /// ``pump()``. Combine snapshots from several adapters with
+    /// ``StreamingResidencyTelemetry/merged(_:)``.
     public var telemetry: StreamingResidencyTelemetry {
         StreamingResidencyTelemetry(
             state: residencyState,
@@ -403,7 +652,8 @@ public final class StreamingAdapter {
             totalChunksEvicted: totalChunksEvicted,
             totalPendingDroppedByEviction: totalPendingDroppedByEviction,
             starvedTickCount: starvedTickCount,
-            lastError: lastError
+            notices: notices,
+            hasEverDroppedOversizedChunk: hasEverDroppedOversizedChunk
         )
     }
 
@@ -430,7 +680,7 @@ public final class StreamingAdapter {
         // Both are "this tick only" signals: a transient squeeze must not pin a
         // stale notice (or a stale pool-blocked verdict, which `residencyState`
         // reads) across every later frame. Re-established below if still true.
-        lastError = nil
+        notices.removeAll(keepingCapacity: true)
         uploadBlockedOnFullPool = false
 
         // Decode telemetry from the source's authoritative, thread-safe stats.
@@ -489,35 +739,66 @@ public final class StreamingAdapter {
         // by bytes (the real hitch cost) with the chunk count as a secondary cap;
         // the first chunk of a tick always goes through so an oversized chunk
         // can't park the backlog forever.
-        var uploaded = 0
+        // `processed` counts chunks this tick's work was actually spent on —
+        // uploads plus transform-drops. With no `chunkTransform` it equals the
+        // upload count, so the cap behaves exactly as it did before the hook;
+        // with one, a run of dropped chunks can't spin user code over the whole
+        // backlog in a single frame.
+        var processed = 0
         var uploadedBytes = 0
         var starvedThisTick = false
-        while uploaded < maxChunkUploadsPerTick, pendingCursor < pendingAdds.count {
-            if uploaded > 0, uploadedBytes >= maxUploadBytesPerTick { break }
-            let chunk = pendingAdds[pendingCursor]
+        while processed < maxChunkUploadsPerTick, pendingCursor < pendingAdds.count {
+            if processed > 0, uploadedBytes >= maxUploadBytesPerTick { break }
+            let queued = pendingAdds[pendingCursor]
 
             // Already resident (a pinned chunk the source re-admitted, or a dup).
-            if slotsByChunk[chunk.id] != nil {
+            // Keyed on the source's id, so this is decided before (and
+            // independently of) any transform.
+            if slotsByChunk[queued.id] != nil {
                 pendingCursor += 1
                 continue
             }
 
-            let batches = chunk.batches.map(Self.toRasterBatch)
+            // Per-chunk processing seam. A `nil` return drops the chunk: no
+            // slots taken, nothing uploaded, not retried.
+            var chunk = queued
+            if let chunkTransform {
+                guard let transformed = chunkTransform(queued) else {
+                    pendingCursor += 1
+                    processed += 1
+                    continue
+                }
+                chunk = transformed
+            }
+
+            let batches = chunk.batches.map(RasterBatch.init)
+            guard !batches.isEmpty else {
+                // A transform that filtered every point away — same as a drop.
+                pendingCursor += 1
+                processed += 1
+                continue
+            }
             if cloud.freeSlotCount < batches.count {
                 if batches.count > cloud.batchCount {
-                    lastError = "chunk needs \(batches.count) slots but pool capacity is \(cloud.batchCount); raise slotCapacity"
+                    raise(.chunkExceedsPoolCapacity(needed: batches.count, capacity: cloud.batchCount))
+                    hasEverDroppedOversizedChunk = true
                     pendingCursor += 1
                     continue
                 }
                 // Pool full, no slot free this tick. Leave the chunk at the
                 // cursor for a later tick (retried when an eviction frees a
                 // slot or the camera moves). Record starvation for telemetry.
-                lastError = "slot pool full (capacity \(cloud.batchCount)); raise slotCapacity or lower budget"
+                raise(.slotPoolFull(capacity: cloud.batchCount))
                 starvedThisTick = true
                 break
             }
             pendingCursor += 1
-            let slots = cloud.addBatches(
+            // The free-slot count was just checked and every blob comes sized to
+            // the chunk's own batch metadata, so the only way this throws is a
+            // `chunkTransform` returning a chunk whose batches and blobs
+            // disagree. Skip that chunk with a notice rather than trapping the
+            // render thread on a caller's bug.
+            guard let slots = try? cloud.addBatches(
                 positionsXYZLow: chunk.xyzLow,
                 positionsXYZMed: chunk.xyzMed,
                 positionsXYZHigh: chunk.xyzHigh,
@@ -525,12 +806,17 @@ public final class StreamingAdapter {
                 levels: chunk.levels,
                 batches: batches,
                 commit: false
-            )
-            slotsByChunk[chunk.id] = slots
-            if isPinnedDepth(chunk.id) { pinnedResidentChunks += 1 }
+            ) else {
+                assertionFailure("StreamingAdapter: addBatches rejected chunk \(queued.id) — a chunkTransform returned inconsistent batches/blobs")
+                processed += 1
+                continue
+            }
+            slotsByChunk[queued.id] = slots
+            if isPinnedDepth(queued.id) { pinnedResidentChunks += 1 }
             totalChunksUploaded += 1
             dirty = true
-            uploaded += 1
+            processed += 1
+            // Post-transform sizes: what was actually memcpy'd this tick.
             uploadedBytes += chunk.xyzLow.count + chunk.xyzMed.count + chunk.xyzHigh.count
                 + chunk.colors.count + chunk.levels.count
         }
@@ -548,37 +834,119 @@ public final class StreamingAdapter {
         if dirty { cloud.commitBatchUpdates() }
 
         residentChunks = slotsByChunk.count
-        residentPoints = cloud.pointCount
+        residentPoints = cloud.residentPointCount
+    }
+
+    /// Record a notice for this tick, collapsing an exact repeat (several
+    /// oversized chunks of the same shape in one drain would otherwise each
+    /// append an identical entry).
+    private func raise(_ notice: StreamingNotice) {
+        if !notices.contains(notice) { notices.append(notice) }
     }
 
     /// Closes the underlying source. Idempotent on the source side.
     ///
     /// Drops the upload backlog, so the "blocked on a full slot pool" verdict
-    /// (and its notice) goes with it — a closed adapter has nothing left to
+    /// (and its notices) goes with it — a closed adapter has nothing left to
     /// place, and must not keep reporting `.settled(.clamped(byPool: true))`.
+    /// ``hasEverDroppedOversizedChunk`` deliberately survives: it records a pool
+    /// that was sized too small, which closing does not undo.
     public func close() {
         pendingAdds.removeAll()
         pendingCursor = 0
         uploadBlockedOnFullPool = false
-        lastError = nil
+        notices.removeAll()
         source.close()
     }
+}
 
-    private static func toRasterBatch(_ s: StreamingRasterBatch) -> RasterBatch {
-        var b = RasterBatch(
-            min: SIMD3<Float>(s.minX, s.minY, s.minZ),
-            max: SIMD3<Float>(s.maxX, s.maxY, s.maxZ),
-            numPoints: s.numPoints,
-            firstPoint: s.firstPoint,
-            fileIndex: s.fileIndex
+// MARK: - Slot-pool sizing
+
+public extension StreamingAdapter {
+    /// Hard ceiling on a streaming pool's slot count, **across all clouds**.
+    ///
+    /// Every slot costs one threadgroup per frame in the LODSelect dispatch
+    /// whether or not it is resident, so the ceiling is a frame-time bound, not
+    /// a memory one. ``slotCapacity(for:budgetBytes:sharingWith:)`` divides it by
+    /// the number of concurrently streaming clouds, so N clouds cost what one
+    /// did.
+    static let maxSlotCapacity = 65536
+
+    /// Slot-count headroom over the byte budget, absorbing slot granularity.
+    ///
+    /// The driver clamps its wanted set by *bytes*, charging each node its actual
+    /// point count; the pool allocates *whole slots*. Every small or partial leaf
+    /// node still occupies a full slot, so a pool sized 1:1 against the budget
+    /// runs out of slots long before the source stops admitting bytes — which
+    /// shows up as ``StreamingNotice/slotPoolFull(capacity:)`` and a rising
+    /// ``starvedTickCount``. Doubling absorbs the typical waste.
+    static let slotGranularityHeadroom = 2
+
+    /// Slot capacity for a streaming pool fed by `info` under `budgetBytes`.
+    ///
+    /// ```
+    /// bytesPerSlot = info.pointsPerBatch × info.bytesPerPoint
+    /// slots        = (budgetBytes / bytesPerSlot) × slotGranularityHeadroom
+    /// capacity     = min(slots, maxSlotCapacity / concurrentClouds)
+    /// ```
+    ///
+    /// clamped to at least 1. Exposed separately from ``makeCloud(context:source:budgetBytes:sharingWith:lodCapacity:label:)``
+    /// for callers that build the cloud themselves (a custom `lodCapacity`,
+    /// pre-seeded `files`) but want the same arithmetic.
+    ///
+    /// - Parameters:
+    ///   - info: the opened source's metadata — supplies both `pointsPerBatch`
+    ///     (the slot width the pool must match) and `bytesPerPoint`.
+    ///   - budgetBytes: **this** source's byte budget, i.e. what you pass to
+    ///     ``setBudget(bytes:)`` — already divided if you split a scene budget.
+    ///   - concurrentClouds: how many streaming clouds share the frame, used to
+    ///     divide ``maxSlotCapacity``.
+    static func slotCapacity(
+        for info: StreamingSourceInfo,
+        budgetBytes: Int,
+        sharingWith concurrentClouds: Int = 1
+    ) -> Int {
+        let bytesPerSlot = max(1, info.pointsPerBatch * info.bytesPerPoint)
+        let slotsByBudget = max(1, budgetBytes / bytesPerSlot)
+        let ceiling = max(1, maxSlotCapacity / max(1, concurrentClouds))
+        return max(1, min(slotsByBudget * slotGranularityHeadroom, ceiling))
+    }
+
+    /// Build a slot-pool ``PointRasteriserPointCloud`` correctly sized for a
+    /// streaming source — the pool this adapter expects, without hand-rolling
+    /// the sizing arithmetic (or, worse, guessing `pointsPerBatch`).
+    ///
+    /// `pointsPerBatch` is taken from the source, so the pool's slot width
+    /// matches the granularity the decoder emits; the slot count comes from
+    /// ``slotCapacity(for:budgetBytes:sharingWith:)``.
+    ///
+    /// ```swift
+    /// let source = try await CopcStreamingPointCloudSource.open(url, options: opts)
+    /// source.setBudget(budgetBytes)
+    /// let cloud = StreamingAdapter.makeCloud(
+    ///     context: context, source: source.info, budgetBytes: budgetBytes
+    /// )
+    /// rasteriser.addPointCloud(cloud)
+    /// let adapter = StreamingAdapter(source: source, cloud: cloud)
+    /// ```
+    ///
+    /// - Parameter lodCapacity: forwarded to the cloud; `nil` (the default) sizes
+    ///   each LOD set to the pool's full point capacity so LOD overflow is
+    ///   impossible when every slot is resident.
+    static func makeCloud(
+        context: Context,
+        source info: StreamingSourceInfo,
+        budgetBytes: Int,
+        sharingWith concurrentClouds: Int = 1,
+        lodCapacity: Int? = nil,
+        label: String = "PointRasteriserPointCloud.Streaming"
+    ) -> PointRasteriserPointCloud {
+        PointRasteriserPointCloud(
+            context: context,
+            slotCapacity: slotCapacity(for: info, budgetBytes: budgetBytes, sharingWith: concurrentClouds),
+            pointsPerBatch: info.pointsPerBatch,
+            lodCapacity: lodCapacity,
+            label: label
         )
-        b.state = s.state
-        b.padding3 = s.padding3
-        b.padding4 = s.padding4
-        b.padding5 = s.padding5
-        b.padding6 = s.padding6
-        b.padding7 = s.padding7
-        b.padding8 = s.padding8
-        return b
     }
 }

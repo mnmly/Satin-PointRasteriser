@@ -25,23 +25,27 @@ struct PointRasteriserSettingsView: View {
                     Toggle("SIMD-group aggregation", isOn: $appState.enableSimdAggregation)
                 }
 
+                // Mirrors `PointSizing`: the pixel band exists only in world
+                // mode, so it is shown only there rather than sitting inert.
                 Section("Point sizing") {
-                    Picker("Mode", selection: $appState.pointSizeMode) {
-                        Text("Screen").tag(PointSizeMode.screenSpace)
-                        Text("World").tag(PointSizeMode.worldSpace)
+                    Picker("Mode", selection: $appState.pointSizingMode) {
+                        Text("Screen").tag(PointRasteriserExampleState.PointSizingMode.screen)
+                        Text("World").tag(PointRasteriserExampleState.PointSizingMode.world)
                     }
                     .pickerStyle(.segmented)
 
-                    sliderRow(title: "Minimum", value: floatBinding(\.minimumPointSize), range: 1 ... 32,
-                              formatter: { String(format: "%.0f", $0) })
-                    sliderRow(title: "Maximum", value: floatBinding(\.maximumPointSize), range: 1 ... 128,
-                              formatter: { String(format: "%.0f", $0) })
-                    sliderRow(
-                        title: "Scale",
-                        value: floatBinding(\.pointSizeScale),
-                        range: appState.pointSizeMode == .worldSpace ? 0.001 ... 0.1 : 1 ... 16,
-                        formatter: { String(format: appState.pointSizeMode == .worldSpace ? "%.3f" : "%.1f", $0) }
-                    )
+                    switch appState.pointSizingMode {
+                    case .screen:
+                        sliderRow(title: "Diameter (px)", value: floatBinding(\.pointSizePixels), range: 1 ... 16,
+                                  formatter: { String(format: "%.1f", $0) })
+                    case .world:
+                        sliderRow(title: "Radius (scene units)", value: floatBinding(\.pointSizeRadius), range: 0.001 ... 0.1,
+                                  formatter: { String(format: "%.3f", $0) })
+                        sliderRow(title: "Minimum (px)", value: floatBinding(\.pointSizeMinimumPixels), range: 1 ... 32,
+                                  formatter: { String(format: "%.0f", $0) })
+                        sliderRow(title: "Maximum (px)", value: floatBinding(\.pointSizeMaximumPixels), range: 1 ... 128,
+                                  formatter: { String(format: "%.0f", $0) })
+                    }
 
                     Toggle("Edge antialiasing", isOn: $appState.pointEdgeAntialiasing)
                 }

@@ -23,10 +23,13 @@ public struct RasterBatch: Sendable {
     public var numPoints: UInt32
     public var firstPoint: UInt32
     public var fileIndex: UInt32
-    public var padding3: UInt32
-    public var padding4: UInt32
-    public var padding5: UInt32
-    public var padding6: UInt32
+    /// Cumulative LOD level counts, two `UInt16` per word (low level in the low
+    /// half). See ``lodCumulativeCounts`` / ``setLODCumulativeCounts(_:)``;
+    /// named to match the Metal `RasterBatch` in `PointRasteriserTypes.h`.
+    public var lodCum01: UInt32
+    public var lodCum23: UInt32
+    public var lodCum45: UInt32
+    public var lodCum67: UInt32
     public var padding7: UInt32
     public var padding8: UInt32
 
@@ -49,10 +52,10 @@ public struct RasterBatch: Sendable {
         self.numPoints = numPoints
         self.firstPoint = firstPoint
         self.fileIndex = fileIndex
-        self.padding3 = 0
-        self.padding4 = 0
-        self.padding5 = 0
-        self.padding6 = 0
+        self.lodCum01 = 0
+        self.lodCum23 = 0
+        self.lodCum45 = 0
+        self.lodCum67 = 0
         self.padding7 = 0
         self.padding8 = 0
     }
@@ -61,20 +64,20 @@ public struct RasterBatch: Sendable {
     ///
     /// `counts[L]` is the number of points in the batch with level ≤ `L`, so
     /// `counts[7] == numPoints` for a bucketed batch. The counts live packed
-    /// two-per-word in ``padding3``…``padding6`` (low level in the low half);
+    /// two-per-word in ``lodCum01``…``lodCum67`` (low level in the low half);
     /// an all-zero result — specifically `counts[7] == 0` — is the legacy
     /// sentinel meaning the batch's points are *not* stored level-ascending
     /// and the cull pass must draw the full `numPoints` range.
     public var lodCumulativeCounts: [UInt16] {
         [
-            UInt16(truncatingIfNeeded: padding3), UInt16(truncatingIfNeeded: padding3 >> 16),
-            UInt16(truncatingIfNeeded: padding4), UInt16(truncatingIfNeeded: padding4 >> 16),
-            UInt16(truncatingIfNeeded: padding5), UInt16(truncatingIfNeeded: padding5 >> 16),
-            UInt16(truncatingIfNeeded: padding6), UInt16(truncatingIfNeeded: padding6 >> 16),
+            UInt16(truncatingIfNeeded: lodCum01), UInt16(truncatingIfNeeded: lodCum01 >> 16),
+            UInt16(truncatingIfNeeded: lodCum23), UInt16(truncatingIfNeeded: lodCum23 >> 16),
+            UInt16(truncatingIfNeeded: lodCum45), UInt16(truncatingIfNeeded: lodCum45 >> 16),
+            UInt16(truncatingIfNeeded: lodCum67), UInt16(truncatingIfNeeded: lodCum67 >> 16),
         ]
     }
 
-    /// Stores the 8 cumulative LOD level counts into ``padding3``…``padding6``.
+    /// Stores the 8 cumulative LOD level counts into ``lodCum01``…``lodCum67``.
     ///
     /// Callers (packers that store batch points level-ascending) must pass
     /// `counts[L]` = number of points with level ≤ `L`, with
@@ -88,10 +91,10 @@ public struct RasterBatch: Sendable {
         for count in counts {
             precondition(count >= 0 && count <= 65535, "cumulative count \(count) does not fit uint16")
         }
-        padding3 = UInt32(counts[0]) | (UInt32(counts[1]) << 16)
-        padding4 = UInt32(counts[2]) | (UInt32(counts[3]) << 16)
-        padding5 = UInt32(counts[4]) | (UInt32(counts[5]) << 16)
-        padding6 = UInt32(counts[6]) | (UInt32(counts[7]) << 16)
+        lodCum01 = UInt32(counts[0]) | (UInt32(counts[1]) << 16)
+        lodCum23 = UInt32(counts[2]) | (UInt32(counts[3]) << 16)
+        lodCum45 = UInt32(counts[4]) | (UInt32(counts[5]) << 16)
+        lodCum67 = UInt32(counts[6]) | (UInt32(counts[7]) << 16)
     }
 }
 
@@ -140,7 +143,7 @@ public struct RasterPixel: Sendable {
 
 /// A CPU- or GPU-packed point cloud: batch metadata, per-file transforms, and
 /// the quantized 30-bit position/color/level buffers produced by
-/// ``PackedPointCloudFixtures/pack(positions:colors:pointsPerBatch:lodLevels:coarseVoxelDivisions:shuffleBatches:)``.
+/// ``PointCloudPacker/pack(positions:colors:pointsPerBatch:lodLevels:coarseVoxelDivisions:shuffleBatches:)``.
 public struct PackedPointCloud: Sendable {
     public var batches: [RasterBatch]
     public var files: [RasterFile]
@@ -192,28 +195,6 @@ public struct PackedPointCloud: Sendable {
     }
 }
 
-/// A batch that survived frustum culling for the current frame, with its
-/// selected precision level and LOD survivor-prefix length. Byte-identical to
-/// the Metal `VisibleBatch`.
-public struct VisibleBatch: Sendable {
-    public var batchIndex: UInt32
-    public var level: Int32
-    public var lodThreshold: Float
-    /// Number of points at the start of the batch the draw passes iterate —
-    /// the LOD survivor prefix the cull kernel computes from
-    /// ``RasterBatch/lodCumulativeCounts``. Equals the batch's full
-    /// `numPoints` for legacy (unbucketed) batches.
-    public var activePoints: UInt32
-
-    /// Creates a visible-batch record; `activePoints` defaults to 0 (filled in by the cull kernel).
-    public init(batchIndex: UInt32 = 0, level: Int32 = 0, lodThreshold: Float = 0) {
-        self.batchIndex = batchIndex
-        self.level = level
-        self.lodThreshold = lodThreshold
-        self.activePoints = 0
-    }
-}
-
 /// Indirect-dispatch threadgroup counts written by a cull/finalize pass and
 /// consumed by `dispatchThreadgroups(indirectBuffer:...)`. Byte-identical to the Metal `CRDispatchArgs`.
 public struct CRDispatchArgs: Sendable {
@@ -235,7 +216,6 @@ public enum PointRasteriserLayout {
     public static let rasterBatchStride = MemoryLayout<RasterBatch>.stride
     public static let rasterFileStride = MemoryLayout<RasterFile>.stride
     public static let rasterPixelStride = MemoryLayout<RasterPixel>.stride
-    public static let visibleBatchStride = MemoryLayout<VisibleBatch>.stride
     public static let dispatchArgsStride = MemoryLayout<CRDispatchArgs>.stride
 }
 

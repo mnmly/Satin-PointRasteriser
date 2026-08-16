@@ -5,25 +5,21 @@ import simd
 /// Neighbor-average hole fill over color + depth, one dispatch per iteration.
 /// The caller ping-pongs the input/output textures between iterations. See
 /// `HoleFill/Shaders.metal`.
-open class HoleFillProcessor: BasePointRasteriserProcessor {
-    public var width: Int = 0 {
-        didSet { set("screenSize", simd_int2(Int32(width), Int32(height))) }
-    }
-    public var height: Int = 0 {
-        didSet { set("screenSize", simd_int2(Int32(width), Int32(height))) }
-    }
+final class HoleFillProcessor: BasePointRasteriserProcessor {
+    var width: Int = 0 { didSet { pushUniforms() } }
+    var height: Int = 0 { didSet { pushUniforms() } }
 
-    public var inputColorTexture: MTLTexture? { didSet { set(inputColorTexture, index: .Custom0) } }
-    public var inputDepthTexture: MTLTexture? { didSet { set(inputDepthTexture, index: .Custom1) } }
-    public var outputColorTexture: MTLTexture? { didSet { set(outputColorTexture, index: .Custom2) } }
-    public var outputDepthTexture: MTLTexture? { didSet { set(outputDepthTexture, index: .Custom3) } }
+    var inputColorTexture: MTLTexture? { didSet { set(inputColorTexture, index: .Custom0) } }
+    var inputDepthTexture: MTLTexture? { didSet { set(inputDepthTexture, index: .Custom1) } }
+    var outputColorTexture: MTLTexture? { didSet { set(outputColorTexture, index: .Custom2) } }
+    var outputDepthTexture: MTLTexture? { didSet { set(outputDepthTexture, index: .Custom3) } }
 
-    open override func setup() {
-        super.setup()
+    override func pushUniforms() {
+        super.pushUniforms()
         set("screenSize", simd_int2(Int32(width), Int32(height)))
     }
 
-    open override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
+    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
         encodeIfReady(
             commandBuffer,
             isReady: width > 0 && height > 0
@@ -33,7 +29,7 @@ open class HoleFillProcessor: BasePointRasteriserProcessor {
     }
 
 #if os(macOS) || os(iOS) || os(visionOS)
-    open override func dispatchThreads(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
+    override func dispatchThreads(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
         let tw = max(pipeline.threadExecutionWidth, 1)
         let th = max(1, pipeline.maxTotalThreadsPerThreadgroup / tw)
         computeEncoder.dispatchThreads(
@@ -43,7 +39,7 @@ open class HoleFillProcessor: BasePointRasteriserProcessor {
     }
 #endif
 
-    open override func dispatchThreadgroups(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
+    override func dispatchThreadgroups(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
         let tw = 16
         let th = 16
         computeEncoder.dispatchThreadgroups(

@@ -23,12 +23,11 @@ enum StreamingResidencyChoice: String, CaseIterable, Hashable {
 /// `PointRasteriserExampleRenderer.update()`), so every slider/toggle here
 /// takes effect on the next frame with no extra plumbing.
 ///
-/// `applyDisplacement` / `applyTint` / `tintAlphaIsCoverage` are deliberately
-/// **not** mirrored here — they're owned by whichever ``DisplacementPass`` /
-/// ``TintPass`` is currently encoding (flipped automatically by `encode`/`disable`),
-/// so a config push from this state always leaves them at their struct default
-/// and lets the pass's own encode call (which runs later in the frame, right
-/// before the rasteriser consumes them) win. LOD capacity is fixed per-cloud at
+/// Displacement / tint activation is **not** mirrored here: it isn't
+/// configuration at all any more, but a slot owned by whichever
+/// ``DisplacementPass`` / ``TintPass`` most recently encoded (see
+/// ``PointRasteriser/isDisplacementActive``), so a config push from this state
+/// can't disturb it. LOD capacity is fixed per-cloud at
 /// ``PointRasteriserPointCloud`` creation (defaulting to the full source count so
 /// overflow can't happen), so it isn't a per-frame config knob.
 @Observable
@@ -75,10 +74,34 @@ final class PointRasteriserExampleState {
 
     // MARK: - Point sizing
 
-    var pointSizeMode: PointSizeMode = .screenSpace
-    var minimumPointSize: Float = 1.0
-    var maximumPointSize: Float = 6.0
-    var pointSizeScale: Float = 5.0
+    /// Which ``PointSizing`` case the UI is editing. The two cases' parameters
+    /// are kept in separate fields below so flipping the picker back and forth
+    /// doesn't lose the other mode's settings.
+    enum PointSizingMode: String, CaseIterable, Hashable {
+        case screen
+        case world
+    }
+
+    var pointSizingMode: PointSizingMode = .screen
+    /// `.screenSpace(pixels:)` — on-screen disc diameter.
+    var pointSizePixels: Float = 5.0
+    /// `.worldSpace(radius:)` — sphere radius in scene units.
+    var pointSizeRadius: Float = 0.01
+    /// `.worldSpace(minimumPixels:maximumPixels:)` — only meaningful in world
+    /// mode, which is why the UI shows these two only there.
+    var pointSizeMinimumPixels: Float = 1.0
+    var pointSizeMaximumPixels: Float = 6.0
+
+    /// The state above as the rasteriser's single point-sizing knob.
+    var pointSizing: PointSizing {
+        switch pointSizingMode {
+        case .screen:
+            return .screenSpace(pixels: pointSizePixels)
+        case .world:
+            return .worldSpace(radius: pointSizeRadius, minimumPixels: pointSizeMinimumPixels, maximumPixels: pointSizeMaximumPixels)
+        }
+    }
+
     /// Analytic per-point edge antialiasing (soft ~1px disc silhouette).
     var pointEdgeAntialiasing: Bool = false
 
@@ -148,8 +171,7 @@ final class PointRasteriserExampleState {
     var dofMaxDefocus: Float = 0.85
 
     /// Builds a fresh ``PointRasteriserConfiguration`` from the current state.
-    /// `applyDisplacement`/`applyTint`/`tintAlphaIsCoverage`/`lodCapacity` are
-    /// intentionally left at their struct defaults; see the type doc comment.
+    /// `lodCapacity` is intentionally left out; see the type doc comment.
     func makeConfiguration() -> PointRasteriserConfiguration {
         PointRasteriserConfiguration(
             renderMode: renderMode,
@@ -162,10 +184,7 @@ final class PointRasteriserExampleState {
             holeFillIterations: holeFillIterations,
             colorizeChunks: colorizeChunks,
             colorizeOverdraw: colorizeOverdraw,
-            pointSizeMode: pointSizeMode,
-            minimumPointSize: minimumPointSize,
-            maximumPointSize: maximumPointSize,
-            pointSizeScale: pointSizeScale,
+            pointSizing: pointSizing,
             writesSceneDepth: writesSceneDepth,
             motionBlur: motionBlur,
             motionBlurSamples: motionBlurSamples,

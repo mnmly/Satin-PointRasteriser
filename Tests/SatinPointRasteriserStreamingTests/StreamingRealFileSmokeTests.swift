@@ -118,7 +118,7 @@ import simd
     time to first residency: \(timeToFirstResidency.map { String(format: "%.3fs", $0) } ?? "n/a")
     drive duration: \(String(format: "%.3f", driveDuration))s
     residentChunks: \(adapter.residentChunks)  residentBatches: \(cloud.residentBatchCount)  residentPoints: \(cloud.residentPointCount)
-    lastError: \(adapter.lastError ?? "none")
+    notices: \(adapter.notices.map(\.description).joined(separator: "; "))
     """)
 
     #expect(cloud.residentBatchCount > 0, "no batches became resident within the timeout")

@@ -28,7 +28,7 @@ typedef struct {
     // half): lodCum01 = cum0 | cum1<<16 … lodCum67 = cum6 | cum7<<16, where
     // cum[L] = points in the batch with level <= L. cum7 == numPoints for a
     // bucketed batch, so lodCum67 == 0 is the legacy sentinel (draw the full
-    // numPoints range). Mirrors RasterBatch.padding3..6 on the Swift side.
+    // numPoints range). Same names on the Swift-side RasterBatch.
     uint lodCum01;
     uint lodCum23;
     uint lodCum45;
@@ -51,13 +51,6 @@ typedef struct {
     uint blue;
     uint count;
 } RasterPixel;
-
-typedef struct {
-    uint batchIndex;
-    int level;
-    float lodThreshold;
-    uint activePoints;   // LOD survivor prefix length computed by cullUpdate
-} VisibleBatch;
 
 typedef struct {
     uint threadgroupsX;

@@ -94,13 +94,10 @@ final class PointRasteriserExampleRenderer: ViewRenderer, @unchecked Sendable {
 
     private var dofDisplacementPass: DisplacementPass?
     private var dofTintPass: TintPass?
-    // Previously-applied DoF toggle states, so `encodeDof` disables a pass only
-    // on the enabled→disabled transition. Calling `disable()` every frame stomps
-    // the rasteriser-global `configuration.applyDisplacement` flag that other
-    // passes (e.g. the 'D'-key sine demo) enable during the same draw.
-    private var dofWasEnabled = false
-    private var dofJitterWasEnabled = false
-    private var dofTranslucentWasEnabled = false
+    // No enabled→disabled edge tracking needed: `disable()` releases the
+    // rasteriser's effect slot only if the calling pass still owns it, so
+    // disabling an idle DoF pass every frame can no longer switch off the
+    // 'D'-key sine demo's displacement.
     /// World-space centre of the loaded cloud, for `dofAutoFocus`.
     private var cloudCenter: SIMD3<Float> = .zero
     /// World-space radius (half bounding diagonal) of the loaded cloud, used to
@@ -135,7 +132,7 @@ final class PointRasteriserExampleRenderer: ViewRenderer, @unchecked Sendable {
         rasteriser = PointRasteriser(context: context)
         pointCloud = PointRasteriserPointCloud(
             context: context,
-            packed: PackedPointCloudFixtures.cubeGrid(pointsPerAxis: 64) // ≈262k points
+            packed: PointCloudFixtures.cubeGrid(pointsPerAxis: 64) // ≈262k points
         )
         super.init(context: context)
     }
@@ -209,6 +206,9 @@ final class PointRasteriserExampleRenderer: ViewRenderer, @unchecked Sendable {
             // cloud: nil → displace every loaded cloud (all imported PLYs), each
             // into its own displacementBuffer.
             displacementPass?.encode(commandBuffer: commandBuffer, cloud: nil)
+        } else {
+            // Safe every frame: releases the slot only if this pass owns it.
+            displacementPass?.disable()
         }
         encodeDof(commandBuffer: commandBuffer)
 
@@ -243,7 +243,6 @@ final class PointRasteriserExampleRenderer: ViewRenderer, @unchecked Sendable {
             return true
         case "d":
             appState.sineDisplacementEnabled.toggle()
-            if !appState.sineDisplacementEnabled { displacementPass?.disable() }
             print("sine displacement \(appState.sineDisplacementEnabled ? "on" : "off")")
             return true
         default:
@@ -347,7 +346,7 @@ final class PointRasteriserExampleRenderer: ViewRenderer, @unchecked Sendable {
                 )
                 rasteriser.addPointCloud(cloud)
                 newClouds.append(cloud)
-                totalPoints += cloud.pointCount
+                totalPoints += cloud.residentPointCount
                 combinedMin = simd_min(combinedMin, cloud.sourceBoundsMin)
                 combinedMax = simd_max(combinedMax, cloud.sourceBoundsMax)
             }
@@ -422,39 +421,23 @@ extension PointRasteriserExampleRenderer {
     /// nothing is streaming.
     private func refreshStreamingTelemetry() {
         guard !streamingAdapters.isEmpty else { return }
-        var chunks = 0
-        var points = 0
-        var freeSlots = 0
-        var pinned = 0
-        var pending = 0
-        var starved = 0
-        var decodeMPS = 0.0
-        var decodePending = 0
-        var decodeInFlight = 0
-        var firstError: String?
         for adapter in streamingAdapters {
             adapter.update(camera: camera, viewport: currentViewport)
-            chunks += adapter.residentChunks
-            points += adapter.residentPoints
-            pinned += adapter.pinnedResidentChunks
-            pending += adapter.pendingUploadCount
-            starved += adapter.starvedTickCount
-            decodeMPS += adapter.decodedPointsPerSecond / 1_000_000
-            decodePending += adapter.decodePendingRequests
-            decodeInFlight += adapter.decodeInFlight
-            if firstError == nil { firstError = adapter.lastError }
         }
-        for cloud in streamingClouds { freeSlots += cloud.freeSlotCount }
-        appState.streamingChunks = chunks
-        appState.streamingPoints = points
-        appState.streamingFreeSlots = freeSlots
-        appState.streamingPinnedChunks = pinned
-        appState.streamingPendingUploads = pending
-        appState.streamingStarvedTicks = starved
-        appState.streamingDecodeMPS = decodeMPS
-        appState.streamingDecodePending = decodePending
-        appState.streamingDecodeInFlight = decodeInFlight
-        if let firstError { appState.errorMessage = firstError }
+        // One scene-wide snapshot instead of a hand-rolled accumulator per field
+        // — `merged` sums the counts, ORs the flags, and takes the weakest
+        // residency state across the set.
+        let t = StreamingResidencyTelemetry.merged(streamingAdapters.map(\.telemetry))
+        appState.streamingChunks = t.residentChunks
+        appState.streamingPoints = t.residentPoints
+        appState.streamingFreeSlots = t.freeSlots
+        appState.streamingPinnedChunks = t.pinnedResidentChunks
+        appState.streamingPendingUploads = t.pendingUploadCount
+        appState.streamingStarvedTicks = t.starvedTickCount
+        appState.streamingDecodeMPS = t.decodedPointsPerSecond / 1_000_000
+        appState.streamingDecodePending = t.decodePendingRequests
+        appState.streamingDecodeInFlight = t.decodeInFlight
+        if let notice = t.notices.first { appState.errorMessage = notice.description }
     }
 
     /// Live-retune the residency detail target (screen px per node; smaller =
@@ -569,19 +552,6 @@ extension PointRasteriserExampleRenderer {
         // The set was already torn down in `loadCOPC(urls:)`; this only appends.
         let isFirst = streamingClouds.isEmpty
 
-        // Pool capacity: cap by budget so we don't oversubscribe VRAM. Every
-        // chunk occupies whole slots (its last batch is partial), so a pool
-        // sized 1:1 to the budget exhausts before the source stops admitting
-        // and the adapter drops chunks ("slot pool full"). 2x slot headroom
-        // absorbs that granularity waste. The 65536-slot ceiling keeps the
-        // per-frame threadgroup count bounded (every slot gets a threadgroup
-        // whether resident or not) and is divided across the set so N clouds
-        // cost what one did.
-        let pointsPerBatch = source.info.pointsPerBatch
-        let bytesPerSlot = pointsPerBatch * source.info.bytesPerPoint
-        let slotsByBudget = max(1, budgetBytes / max(1, bytesPerSlot))
-        let slotCapacity = min(slotsByBudget * 2, 65536 / max(1, cloudCount))
-
         // The source pre-shifts every chunk's positions by `info.originShift`
         // so they're small FP32-safe values centered near origin. We
         // deliberately do NOT bake originShift back into RasterFile.world —
@@ -594,11 +564,14 @@ extension PointRasteriserExampleRenderer {
             Float(source.info.originShift.y),
             Float(source.info.originShift.z)
         )
-        let cloud = PointRasteriserPointCloud(
+        // Pool sizing (budget → slots, granularity headroom, threadgroup ceiling
+        // divided across the open set) lives in the streaming target; see
+        // `StreamingAdapter.slotCapacity(for:budgetBytes:sharingWith:)`.
+        let cloud = StreamingAdapter.makeCloud(
             context: defaultContext,
-            slotCapacity: slotCapacity,
-            pointsPerBatch: pointsPerBatch,
-            label: "PointRasteriserPointCloud.Streaming"
+            source: source.info,
+            budgetBytes: budgetBytes,
+            sharingWith: cloudCount
         )
         rasteriser.addPointCloud(cloud)
         streamingClouds.append(cloud)
@@ -645,34 +618,21 @@ extension PointRasteriserExampleRenderer {
     /// sees this frame's displacement + tint). Disables a pass when its
     /// toggle is off.
     func encodeDof(commandBuffer: MTLCommandBuffer) {
-        guard appState.dofEnabled else {
-            // Only disable on the enabled→disabled transition; disabling every
-            // frame would stomp the rasteriser-global `applyDisplacement` flag
-            // that other passes (the sine demo) enable during the same draw.
-            if dofWasEnabled {
-                dofDisplacementPass?.disable(); dofTintPass?.disable()
-            }
-            dofWasEnabled = false
-            dofJitterWasEnabled = false
-            dofTranslucentWasEnabled = false
-            return
-        }
-        dofWasEnabled = true
         // cloud: nil → apply DoF to every loaded cloud. `bindDof` binds the front
         // cloud's world/focus for all of them; imported PLYs share an identity
-        // world matrix, so that's exact here.
-        if appState.dofJitter {
+        // world matrix, so that's exact here. Encode-or-disable unconditionally:
+        // slot ownership is per pass, so a disabled DoF pass leaves the sine
+        // demo's displacement (claimed earlier in this same draw) alone.
+        if appState.dofEnabled, appState.dofJitter {
             dofDisplacementPass?.encode(commandBuffer: commandBuffer, cloud: nil)
-        } else if dofJitterWasEnabled {
+        } else {
             dofDisplacementPass?.disable()
         }
-        dofJitterWasEnabled = appState.dofJitter
-        if appState.dofTranslucent {
+        if appState.dofEnabled, appState.dofTranslucent {
             dofTintPass?.encode(commandBuffer: commandBuffer, cloud: nil)
-        } else if dofTranslucentWasEnabled {
+        } else {
             dofTintPass?.disable()
         }
-        dofTranslucentWasEnabled = appState.dofTranslucent
     }
 
     /// Bind USER0 = per-cloud camera (modelView + focal distance), USER1 = the

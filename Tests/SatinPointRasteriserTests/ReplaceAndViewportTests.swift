@@ -72,7 +72,7 @@ private final class ReplaceHarness {
         config.enableCLOD = false
         config.enableFrustumCulling = false
         config.holeFillIterations = 0
-        config.pointSizeScale = 6
+        config.pointSizing = .screenSpace(pixels: 6)
         configure(&config)
         rasteriser.configuration = config
         rasteriser.resize(size: (Float(width), Float(height)), scaleFactor: 1)
@@ -108,7 +108,7 @@ private final class ReplaceHarness {
     let h = ReplaceHarness(device: device)
 
     let (rp, rc) = solidGrid(pointsPerAxis: 16, color: red)
-    let cloud = PointRasteriserPointCloud(context: h.context, packed: PackedPointCloudFixtures.pack(positions: rp, colors: rc))
+    let cloud = PointRasteriserPointCloud(context: h.context, packed: PointCloudPacker.pack(positions: rp, colors: rc))
     let identity = ObjectIdentifier(cloud)
     h.rasteriser.addPointCloud(cloud)
 
@@ -117,7 +117,7 @@ private final class ReplaceHarness {
     #expect(before.dominantCounts().red > 0, "expected red before replace")
 
     let (gp, gc) = solidGrid(pointsPerAxis: 16, color: green)
-    cloud.replacePackedPointCloud(PackedPointCloudFixtures.pack(positions: gp, colors: gc))
+    cloud.replacePackedPointCloud(PointCloudPacker.pack(positions: gp, colors: gc))
 
     #expect(cloud.contentGeneration > gen0, "replace must bump contentGeneration")
     #expect(ObjectIdentifier(cloud) == identity, "replace must preserve object identity")
@@ -135,14 +135,14 @@ private final class ReplaceHarness {
     let h = ReplaceHarness(device: device)
 
     let (sp, sc) = solidGrid(pointsPerAxis: 8, color: green)      // 512 pts
-    let small = PackedPointCloudFixtures.pack(positions: sp, colors: sc)
+    let small = PointCloudPacker.pack(positions: sp, colors: sc)
     let cloud = PointRasteriserPointCloud(context: h.context, packed: small)
     h.rasteriser.addPointCloud(cloud)
     _ = h.render()
     let smallCap = cloud.lodCapacity
 
     let (lp, lc) = solidGrid(pointsPerAxis: 48, color: red)       // 110_592 pts
-    let large = PackedPointCloudFixtures.pack(positions: lp, colors: lc)
+    let large = PointCloudPacker.pack(positions: lp, colors: lc)
     cloud.replacePackedPointCloud(large)
     #expect(cloud.totalPoints == large.pointCount)
     #expect(cloud.lodCapacity >= large.pointCount, "lodCapacity must grow to cover new points")
@@ -161,7 +161,7 @@ private final class ReplaceHarness {
     let h = ReplaceHarness(device: device)
 
     let (lp, lc) = solidGrid(pointsPerAxis: 40, color: red)       // 64_000 pts, full cube
-    let large = PackedPointCloudFixtures.pack(positions: lp, colors: lc)
+    let large = PointCloudPacker.pack(positions: lp, colors: lc)
     let cloud = PointRasteriserPointCloud(context: h.context, packed: large)
     h.rasteriser.addPointCloud(cloud)
     guard let before = h.render() else { Issue.record("render 1 failed"); return }
@@ -169,7 +169,7 @@ private final class ReplaceHarness {
 
     // A tiny green cluster near the center — a strict spatial + count subset.
     let (sp, sc) = solidGrid(pointsPerAxis: 6, color: green, span: 0.2)
-    cloud.replacePackedPointCloud(PackedPointCloudFixtures.pack(positions: sp, colors: sc))
+    cloud.replacePackedPointCloud(PointCloudPacker.pack(positions: sp, colors: sc))
     #expect(cloud.totalPoints < large.pointCount)
 
     guard let after = h.render() else { Issue.record("render 2 failed"); return }
@@ -198,7 +198,7 @@ private final class ReplaceHarness {
     let ppb = 10240
 
     let cpuCloud = PointRasteriserPointCloud(context: context, gpuPackPointCount: count, pointsPerBatch: ppb)
-    cpuCloud.replacePackedPointCloud(PackedPointCloudFixtures.pack(positions: positions, colors: colors, pointsPerBatch: ppb))
+    cpuCloud.replacePackedPointCloud(PointCloudPacker.pack(positions: positions, colors: colors, pointsPerBatch: ppb))
 
     let gpuCloud = PointRasteriserPointCloud(context: context, gpuPackPointCount: count, pointsPerBatch: ppb)
     let posBuf = device.makeBuffer(bytes: positions, length: count * MemoryLayout<SIMD3<Float>>.stride, options: .storageModeShared)!
@@ -230,7 +230,7 @@ private final class ReplaceHarness {
     }
 
     let (lp, lc) = solidGrid(pointsPerAxis: 40, color: red) // 64_000 pts → many amortized frames
-    let cloud = PointRasteriserPointCloud(context: h.context, packed: PackedPointCloudFixtures.pack(positions: lp, colors: lc))
+    let cloud = PointRasteriserPointCloud(context: h.context, packed: PointCloudPacker.pack(positions: lp, colors: lc))
     h.rasteriser.addPointCloud(cloud)
     // Frame 1 is a forced full sweep (red published); frame 2 begins a partial
     // amortized sweep (double-buffered), left deliberately mid-flight.
@@ -239,7 +239,7 @@ private final class ReplaceHarness {
 
     // Replace mid-sweep → resets the sweep to a fresh full sweep of the new data.
     let (gp, gc) = solidGrid(pointsPerAxis: 16, color: green)
-    cloud.replacePackedPointCloud(PackedPointCloudFixtures.pack(positions: gp, colors: gc))
+    cloud.replacePackedPointCloud(PointCloudPacker.pack(positions: gp, colors: gc))
 
     guard let after = h.render() else { Issue.record("render failed"); return }
     let counts = after.dominantCounts()
@@ -256,7 +256,7 @@ private final class ReplaceHarness {
     let h = ReplaceHarness(device: device)
 
     let (rp, rc) = solidGrid(pointsPerAxis: 20, color: red)
-    let cloud = PointRasteriserPointCloud(context: h.context, packed: PackedPointCloudFixtures.pack(positions: rp, colors: rc))
+    let cloud = PointRasteriserPointCloud(context: h.context, packed: PointCloudPacker.pack(positions: rp, colors: rc))
     h.rasteriser.addPointCloud(cloud)
 
     // Several high-quality frames first — the nearest processors are never
@@ -289,13 +289,13 @@ private final class ReplaceHarness {
     let rasteriser = PointRasteriser(context: context)
     rasteriser.setup()
     var cfg = PointRasteriserConfiguration()
-    cfg.enableCLOD = false; cfg.enableFrustumCulling = false; cfg.holeFillIterations = 0; cfg.pointSizeScale = 6
+    cfg.enableCLOD = false; cfg.enableFrustumCulling = false; cfg.holeFillIterations = 0; cfg.pointSizing = .screenSpace(pixels: 6)
     rasteriser.configuration = cfg
 
     let renderW = 256, renderH = 128
     rasteriser.resize(size: (Float(renderW), Float(renderH)), scaleFactor: 1)
     let (rp, rc) = solidGrid(pointsPerAxis: 20, color: red)
-    let cloud = PointRasteriserPointCloud(context: context, packed: PackedPointCloudFixtures.pack(positions: rp, colors: rc))
+    let cloud = PointRasteriserPointCloud(context: context, packed: PointCloudPacker.pack(positions: rp, colors: rc))
     rasteriser.addPointCloud(cloud)
 
     // Composite target twice as wide as the rasteriser output; draw into the LEFT half.

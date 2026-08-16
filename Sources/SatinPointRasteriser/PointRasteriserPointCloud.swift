@@ -4,6 +4,37 @@ import os
 import Satin
 import simd
 
+/// A recoverable, **data-dependent** failure of a slot-pool mutation.
+///
+/// Distinct from the programmer errors the slot-pool API still traps on
+/// (calling a slot-pool method on a wholesale cloud, passing an out-of-range
+/// slot index): those indicate broken calling code and stay `precondition`s.
+/// These three describe *inputs* — a residency delta that outgrew the pool, a
+/// chunk packed at the wrong granularity, a truncated payload — which any
+/// streaming producer can legitimately hand you at runtime and which a caller
+/// can handle by backing off, re-packing, or dropping the chunk.
+///
+/// ``PointRasteriserPointCloud/addBatches(positionsXYZLow:positionsXYZMed:positionsXYZHigh:colors:levels:batches:commit:)``
+/// validates **all** of these before it consumes a single slot or copies a
+/// single byte, so a throw leaves the pool exactly as it was.
+public enum SlotPoolError: Error, Equatable, Sendable {
+    /// Which per-point blob was short. Reported by ``sourceDataTooSmall(blob:needPoints:havePoints:)``.
+    public enum PointBlob: String, Sendable {
+        case xyzLow, xyzMed, xyzHigh, colors, levels
+    }
+
+    /// The pool has fewer free slots than the call needs. Free a slot
+    /// (``PointRasteriserPointCloud/removeBatches(slots:commit:)``) or size the
+    /// pool larger; the pool is untouched.
+    case insufficientFreeSlots(needed: Int, free: Int)
+    /// A batch declares more points than one slot holds — the producer packed
+    /// at a different `pointsPerBatch` than this pool was built with.
+    case batchExceedsSlotCapacity(numPoints: Int, pointsPerBatch: Int)
+    /// A per-point blob is shorter than the batch metadata claims (truncated or
+    /// mismatched payload). Counts are in **points**, not bytes.
+    case sourceDataTooSmall(blob: PointBlob, needPoints: Int, havePoints: Int)
+}
+
 /// A point cloud rendered by ``PointRasteriser``.
 ///
 /// Owns two buffer families:
@@ -92,8 +123,6 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     public private(set) var residentBatchCount: Int
     /// Sum of `numPoints` across resident batches.
     public private(set) var residentPointCount: Int
-    /// Alias for ``residentPointCount`` (streaming-adapter parity).
-    public var pointCount: Int { residentPointCount }
     /// Free slots available for ``addBatches``.
     public var freeSlotCount: Int { freeSlots.count }
 
@@ -107,11 +136,12 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     // MARK: - Per-point feature buffers
 
     /// Optional per-point displacement (`float3`, 16 B stride), added to positions
-    /// in the depth + color passes when ``PointRasteriserConfiguration/applyDisplacement``
-    /// is set. Auto-allocated by a ``DisplacementPass``.
+    /// in the depth + color passes while ``PointRasteriser/isDisplacementActive``
+    /// (i.e. some ``DisplacementPass`` holds the slot). Auto-allocated by a
+    /// ``DisplacementPass``.
     public var displacementBuffer: MTLBuffer?
     /// Optional per-point tint (`float4`, 16 B stride), mixed in the color pass
-    /// when ``PointRasteriserConfiguration/applyTint`` is set. Auto-allocated by a ``TintPass``.
+    /// while ``PointRasteriser/isTintActive``. Auto-allocated by a ``TintPass``.
     public var tintBuffer: MTLBuffer?
     /// Previous frame's displacement per rendering camera, for motion-blur velocity.
     public var prevDisplacementBuffers: [ObjectIdentifier: MTLBuffer] = [:]
@@ -144,12 +174,12 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     public private(set) var levelsBuffer: MTLBuffer?
 
     // Ring-buffered per-file transforms.
-    public private(set) var filesBuffer: MTLBuffer?
-    public private(set) var filesBufferOffset: Int = 0
+    private(set) var filesBuffer: MTLBuffer?
+    private(set) var filesBufferOffset: Int = 0
     private var filesSlotIndex: Int = -1
     private var filesSlotStride: Int = 0
     /// Files ring depth: Satin triple-buffering × 2 (stereo headroom).
-    public static let filesBufferSlotCount = Satin.maxBuffersInFlight * 2
+    static let filesBufferSlotCount = Satin.maxBuffersInFlight * 2
 
     // MARK: - LOD buffer sets
 
@@ -166,9 +196,9 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     private var frontIsA = true
 
     /// Next source batch to process in the in-flight sweep (0 = sweep start).
-    public private(set) var sweepCursor = 0
+    private(set) var sweepCursor = 0
     /// Whether a completed sweep has ever populated the front set.
-    public private(set) var hasFrontData = false
+    private(set) var hasFrontData = false
 
     private var front: LODSet { frontIsA ? lodSetA : (lodSetB ?? lodSetA) }
     private var back: LODSet {
@@ -180,18 +210,18 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     public var isDoubleBuffered: Bool { lodSetB != nil }
 
     // Front-set accessors (raster passes read these).
-    public var frontLodPositionsBuffer: MTLBuffer? { front.positions }
-    public var frontLodColorsBuffer: MTLBuffer? { front.colors }
-    public var frontLodSourceIndicesBuffer: MTLBuffer? { front.sourceIndices }
-    public var frontLodStatsBuffer: MTLBuffer? { front.stats }
-    public var frontLodDispatchArgsBuffer: MTLBuffer? { front.dispatchArgs }
+    var frontLodPositionsBuffer: MTLBuffer? { front.positions }
+    var frontLodColorsBuffer: MTLBuffer? { front.colors }
+    var frontLodSourceIndicesBuffer: MTLBuffer? { front.sourceIndices }
+    var frontLodStatsBuffer: MTLBuffer? { front.stats }
+    var frontLodDispatchArgsBuffer: MTLBuffer? { front.dispatchArgs }
 
     // Back-set accessors (LODSelect + finalize write these).
-    public var backLodPositionsBuffer: MTLBuffer? { back.positions }
-    public var backLodColorsBuffer: MTLBuffer? { back.colors }
-    public var backLodSourceIndicesBuffer: MTLBuffer? { back.sourceIndices }
-    public var backLodStatsBuffer: MTLBuffer? { back.stats }
-    public var backLodDispatchArgsBuffer: MTLBuffer? { back.dispatchArgs }
+    var backLodPositionsBuffer: MTLBuffer? { back.positions }
+    var backLodColorsBuffer: MTLBuffer? { back.colors }
+    var backLodSourceIndicesBuffer: MTLBuffer? { back.sourceIndices }
+    var backLodStatsBuffer: MTLBuffer? { back.stats }
+    var backLodDispatchArgsBuffer: MTLBuffer? { back.dispatchArgs }
 
     // MARK: - Wholesale init
 
@@ -515,7 +545,7 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     /// subsequent write (e.g. a GPU pack) fills them and ``commitBatchUpdates()``
     /// publishes the metadata.
     @discardableResult
-    public func reserveContiguousSlots(count n: Int) -> Int? {
+    public func reserveContiguousSlots(_ n: Int) -> Int? {
         precondition(isSlotPool, "reserveContiguousSlots requires a slot-pool cloud")
         guard n > 0, n <= batchCount else { return nil }
         var s = 0
@@ -547,7 +577,13 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     ///   - commit: re-upload the GPU-visible `batchesBuffer` before returning
     ///     (pass `false` for a batch of calls, then ``commitBatchUpdates()``).
     /// - Returns: the slot index chosen for each input batch.
-    /// - Precondition: `freeSlotCount >= batches.count`.
+    /// - Throws: ``SlotPoolError`` when the *inputs* can't be placed — too few
+    ///   free slots, a batch wider than one slot, or a blob shorter than its
+    ///   batch metadata claims. Every check runs **before** any slot is consumed
+    ///   or any byte copied, so a throw leaves the pool exactly as it was and the
+    ///   call can be retried after freeing slots or re-packing.
+    /// - Precondition: a slot-pool cloud (wholesale clouds use
+    ///   ``replacePackedPointCloud(_:)``).
     @discardableResult
     public func addBatches(
         positionsXYZLow: Data,
@@ -557,10 +593,14 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
         levels: Data,
         batches: [RasterBatch],
         commit: Bool = true
-    ) -> [Int] {
+    ) throws(SlotPoolError) -> [Int] {
         precondition(isSlotPool, "addBatches requires a slot-pool cloud")
-        precondition(batches.count <= freeSlots.count, "addBatches: not enough free slots (have \(freeSlots.count), need \(batches.count))")
         guard !batches.isEmpty else { return [] }
+        try validate(
+            batches,
+            xyzLow: positionsXYZLow, xyzMed: positionsXYZMed, xyzHigh: positionsXYZHigh,
+            colors: colors, levels: levels
+        )
 
         // Pin each blob **once** around the whole batch loop rather than paying a
         // `Data.withUnsafeBytes` entry per blob per batch (5 × batches closures).
@@ -577,6 +617,42 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
         }
         if commit { flushBatchMirror() }
         return assigned
+    }
+
+    /// Whole-input precheck for ``addBatches``: every data-dependent failure is
+    /// decided here, up front, so the write loop below can never fail part-way
+    /// through and leave the pool holding half a chunk.
+    private func validate(
+        _ batches: [RasterBatch],
+        xyzLow: Data, xyzMed: Data, xyzHigh: Data, colors: Data, levels: Data
+    ) throws(SlotPoolError) {
+        guard batches.count <= freeSlots.count else {
+            throw .insufficientFreeSlots(needed: batches.count, free: freeSlots.count)
+        }
+        // Highest point index any batch reads from the blobs. Empty batches copy
+        // nothing (``copySlice`` early-outs), so they impose no requirement.
+        var requiredPoints = 0
+        for batch in batches {
+            let count = Int(batch.numPoints)
+            guard count <= pointsPerBatch else {
+                throw .batchExceedsSlotCapacity(numPoints: count, pointsPerBatch: pointsPerBatch)
+            }
+            if count > 0 { requiredPoints = max(requiredPoints, Int(batch.firstPoint) + count) }
+        }
+        guard requiredPoints > 0 else { return }
+        // 4 B/point for the three axis packs + colors, 1 B/point for levels.
+        for (blob, data, stride) in [
+            (SlotPoolError.PointBlob.xyzLow, xyzLow, 4),
+            (.xyzMed, xyzMed, 4),
+            (.xyzHigh, xyzHigh, 4),
+            (.colors, colors, 4),
+            (.levels, levels, 1),
+        ] {
+            let have = data.count / stride
+            guard have >= requiredPoints else {
+                throw .sourceDataTooSmall(blob: blob, needPoints: requiredPoints, havePoints: have)
+            }
+        }
     }
 
     /// Slot-assign + memcpy loop of ``addBatches``, over already-pinned blobs.
@@ -596,8 +672,9 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
 
             let dstFirst = slot * pointsPerBatch
             let srcFirst = Int(batch.firstPoint)
+            // `numPoints <= pointsPerBatch` and the blob-length requirements were
+            // proven by `validate(_:…)` before any slot was taken.
             let count = Int(batch.numPoints)
-            precondition(count <= pointsPerBatch, "batch numPoints (\(count)) exceeds slot capacity (\(pointsPerBatch))")
 
             copySlice(low, srcOffsetPoints: srcFirst, dstOffsetPoints: dstFirst, count: count, stride: 4, into: xyzLowBuffer)
             copySlice(med, srcOffsetPoints: srcFirst, dstOffsetPoints: dstFirst, count: count, stride: 4, into: xyzMedBuffer)
@@ -703,7 +780,7 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     }
 
     /// Pack-order source index for a front-set LOD point (picking).
-    public func frontLodSourceIndex(at lodIndex: Int) -> UInt32? {
+    public func frontLODSourceIndex(at lodIndex: Int) -> UInt32? {
         guard lodIndex >= 0, lodIndex < lodCapacity else { return nil }
         return front.sourceIndices.contents().load(fromByteOffset: lodIndex * MemoryLayout<UInt32>.stride, as: UInt32.self)
     }
@@ -711,17 +788,17 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     // MARK: - Amortized sweep lifecycle
 
     /// A per-frame slice of the LOD sweep.
-    public struct LODChunk: Sendable {
-        public let firstBatch: Int
-        public let batchCount: Int
-        public let startsSweep: Bool
-        public let completesSweep: Bool
+    struct LODChunk: Sendable {
+        let firstBatch: Int
+        let batchCount: Int
+        let startsSweep: Bool
+        let completesSweep: Bool
     }
 
     /// Plan this frame's LOD chunk given a per-frame point budget (0 = full
     /// sweep). Budget is approximate at batch granularity; the very first sweep
     /// always runs full so a freshly loaded cloud is never blank.
-    public func planLODChunk(pointBudget: Int) -> LODChunk {
+    func planLODChunk(pointBudget: Int) -> LODChunk {
         let amortize = pointBudget > 0 && hasFrontData
         let firstBatch = sweepCursor
         var count = 0
@@ -743,7 +820,7 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     }
 
     /// Advance the sweep cursor after encoding `chunk`; swap on completion.
-    public func advanceSweep(after chunk: LODChunk) {
+    func advanceSweep(after chunk: LODChunk) {
         if chunk.completesSweep {
             sweepCursor = 0
             hasFrontData = true
@@ -759,7 +836,7 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     }
 
     /// Lazily allocate the second LOD set so sweeps can double-buffer.
-    public func ensureDoubleBuffered() {
+    func ensureDoubleBuffered() {
         guard lodSetB == nil else { return }
         lodSetB = makeLODSet(tag: "B")
     }
@@ -767,7 +844,7 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     // MARK: - Files ring
 
     /// Per-frame per-camera transform push.
-    public func updateFiles(viewProjection: simd_float4x4, modelMatrix: simd_float4x4, prevViewProjection: simd_float4x4? = nil) {
+    func updateFiles(viewProjection: simd_float4x4, modelMatrix: simd_float4x4, prevViewProjection: simd_float4x4? = nil) {
         guard !files.isEmpty, let filesBuffer else { return }
         var snapshot = files
         for index in snapshot.indices {
@@ -901,6 +978,9 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
         let byteCount = count * stride
         let srcByteOffset = srcOffsetPoints * stride
         let dstByteOffset = dstOffsetPoints * stride
+        // Both are proven unreachable by `validate(_:…)` / the fixed slot grid;
+        // kept as cheap traps so a future caller of this helper can't silently
+        // read or write out of bounds.
         precondition(srcByteOffset + byteCount <= source.count, "addBatches: source data too small for batch")
         precondition(dstByteOffset + byteCount <= buffer.length, "addBatches: dest buffer too small")
         let src = source.baseAddress!.advanced(by: srcByteOffset)

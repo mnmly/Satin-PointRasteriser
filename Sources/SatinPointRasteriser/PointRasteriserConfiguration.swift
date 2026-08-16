@@ -12,24 +12,72 @@ public enum RenderMode: Int32, CaseIterable, Hashable, Sendable {
     case nearestPoint = 1
 }
 
-/// How a point's screen footprint (splat radius) is derived. Mirrors
-/// Satin-ComputeRasteriser's `PointSizeMode`; the raw values match the Metal
+/// Raw shader-side footprint mode. Internal: the public knob is ``PointSizing``,
+/// which this (plus the scale/min/max trio) is derived from at the rasteriser's
+/// single uniform push point. The raw values match the Metal
 /// `pointFootprintRadius` `pointSizeMode` branch (0 = screen space, 1 = world).
-public enum PointSizeMode: Int32, CaseIterable, Hashable, Sendable {
-    /// `pointSizeScale / length(viewSpacePosition)` clamped to `[min, max]`
-    /// pixels. `pointSizeScale` reads as "pixels at one unit of view distance";
-    /// under an orthographic projection size is a constant `pointSizeScale`.
+enum PointSizeMode: Int32, CaseIterable, Hashable, Sendable {
     case screenSpace = 0
-    /// Perspective projection of a world-space sphere radius. `pointSizeScale`
-    /// is the sphere radius in scene units; FOV and screen height affect size.
     case worldSpace = 1
 }
 
-/// Runtime configuration for a ``PointRasteriser``. Values are pushed to the
-/// pass processors via the ``PointRasteriser``'s setter→needsUpdate path
-/// (mirrors Satin-ComputeRasteriser's `ComputeRasteriserConfiguration`).
-/// Conforms to `Equatable` so the rasteriser can skip the uniform re-push when
-/// a caller re-assigns an unchanged configuration (a common per-frame pattern).
+/// How a point's screen footprint (splat **diameter**) is derived.
+///
+/// The two cases carry exactly the parameters their mode uses, so a knob that
+/// can't affect the picture isn't representable: screen-space sizing has no
+/// pixel band (there is no depth-varying size to bound), and world-space sizing
+/// always has one.
+///
+/// - Important: whichever case is used, the raster shaders cap the resulting
+///   footprint **radius at 16 px** — a ~33 px disc (`pointFootprintRadius` in
+///   `Common.metal`). Asking for a larger diameter silently clamps there;
+///   supersample with ``PointRasteriser/renderScale`` if you need finer edges on
+///   big splats rather than a bigger cap.
+public enum PointSizing: Sendable, Hashable {
+    /// Fixed on-screen diameter in pixels, depth-independent — every point is
+    /// the same size no matter how far away it is, under both perspective and
+    /// orthographic projections.
+    case screenSpace(pixels: Float)
+    /// World-space sphere radius (scene units) projected to pixels, so points
+    /// shrink with distance, clamped to the `minimumPixels ... maximumPixels`
+    /// band to bound the near/far extremes. The lower bound is floored at 1 px
+    /// by the shader.
+    case worldSpace(radius: Float, minimumPixels: Float = 1, maximumPixels: Float = 5)
+}
+
+extension PointSizing {
+    /// The four shader uniforms this sizing resolves to, **before**
+    /// ``PointRasteriser/renderScale`` is applied (see
+    /// `PointRasteriser.pointSizeUniforms`, the only caller).
+    ///
+    /// `.screenSpace` feeds `pixels` through as the scale and leaves the band at
+    /// `1 ... pixels`; the screen-space branch of `pointFootprintRadius` ignores
+    /// the band entirely, so those two values are inert placeholders that keep
+    /// the uniform block fully written.
+    var uniforms: (mode: PointSizeMode, scale: Float, minimumPixels: Float, maximumPixels: Float) {
+        switch self {
+        case let .screenSpace(pixels):
+            return (.screenSpace, pixels, 1, pixels)
+        case let .worldSpace(radius, minimumPixels, maximumPixels):
+            return (.worldSpace, radius, minimumPixels, maximumPixels)
+        }
+    }
+}
+
+/// Runtime configuration for a ``PointRasteriser`` (mirrors
+/// Satin-ComputeRasteriser's `ComputeRasteriserConfiguration`).
+///
+/// Assigning it is pure data: the rasteriser pushes the derived uniforms to its
+/// pass processors from a single point inside
+/// ``PointRasteriser/update(renderContext:camera:viewport:index:)``, so a change
+/// takes effect on the next frame it is driven. Conforms to `Equatable` so
+/// re-assigning an unchanged configuration — a common per-frame pattern — costs
+/// nothing.
+///
+/// Displacement / tint activation is deliberately **not** here: it belongs to
+/// whichever ``DisplacementPass`` / ``TintPass`` most recently encoded (see
+/// ``PointRasteriser/isDisplacementActive``), so rebuilding this struct from
+/// scratch every frame cannot disturb it.
 public struct PointRasteriserConfiguration: Sendable, Equatable {
     /// Rasterization strategy; see ``RenderMode``.
     public var renderMode: RenderMode
@@ -43,14 +91,8 @@ public struct PointRasteriserConfiguration: Sendable, Equatable {
     /// path is the simpler, non-divergent copy of the raster logic. Not yet
     /// re-measured on pre-Apple9 hardware, where atomic throughput matters more.
     public var enableSimdAggregation: Bool
-    /// Footprint sizing mode; see ``PointSizeMode``.
-    public var pointSizeMode: PointSizeMode
-    /// Lower clamp (pixels) on the computed footprint diameter.
-    public var minimumPointSize: Float
-    /// Upper clamp (pixels) on the computed footprint diameter.
-    public var maximumPointSize: Float
-    /// Scale applied before clamping; interpreted per ``pointSizeMode``.
-    public var pointSizeScale: Float
+    /// Footprint sizing; see ``PointSizing``.
+    public var pointSizing: PointSizing
     /// Frustum-cull each source batch's AABB in the LODSelect pass.
     public var enableFrustumCulling: Bool
     /// Continuous LOD master switch. When `false`, the LODSelect pass writes a
@@ -102,12 +144,6 @@ public struct PointRasteriserConfiguration: Sendable, Equatable {
     /// the render pass depth attachment and depth-tests (`.greaterEqual`), so
     /// Satin meshes inter-occlude with the cloud. `false` = always-on-top overlay.
     public var writesSceneDepth: Bool
-    /// Add per-point displacement in the depth + color passes; see full docs above.
-    public var applyDisplacement: Bool
-    /// Mix per-point tint in the color pass; see full docs above.
-    public var applyTint: Bool
-    /// Translucent-defocus / weighted-blended-OIT mode; see full docs above.
-    public var tintAlphaIsCoverage: Bool
     /// Motion-blur shutter strength (0 = off).
     public var motionBlur: Float
     /// Maximum motion-blur sub-samples along the velocity vector.
@@ -142,13 +178,7 @@ public struct PointRasteriserConfiguration: Sendable, Equatable {
         holeFillIterations: Int = 0,
         colorizeChunks: Bool = false,
         colorizeOverdraw: Bool = false,
-        pointSizeMode: PointSizeMode = .screenSpace,
-        minimumPointSize: Float = 1.0,
-        maximumPointSize: Float = 5.0,
-        pointSizeScale: Float = 5.0,
-        applyDisplacement: Bool = false,
-        applyTint: Bool = false,
-        tintAlphaIsCoverage: Bool = false,
+        pointSizing: PointSizing = .screenSpace(pixels: 5),
         writesSceneDepth: Bool = true,
         motionBlur: Float = 0.0,
         motionBlurSamples: Int = 8,
@@ -164,10 +194,7 @@ public struct PointRasteriserConfiguration: Sendable, Equatable {
     ) {
         self.renderMode = renderMode
         self.enableSimdAggregation = enableSimdAggregation
-        self.pointSizeMode = pointSizeMode
-        self.minimumPointSize = minimumPointSize
-        self.maximumPointSize = maximumPointSize
-        self.pointSizeScale = pointSizeScale
+        self.pointSizing = pointSizing
         self.enableFrustumCulling = enableFrustumCulling
         self.enableCLOD = enableCLOD
         self.lodBias = lodBias
@@ -181,12 +208,58 @@ public struct PointRasteriserConfiguration: Sendable, Equatable {
         self.colorizeChunks = colorizeChunks
         self.colorizeOverdraw = colorizeOverdraw
         self.writesSceneDepth = writesSceneDepth
-        self.applyDisplacement = applyDisplacement
-        self.applyTint = applyTint
-        self.tintAlphaIsCoverage = tintAlphaIsCoverage
         self.motionBlur = motionBlur
         self.motionBlurSamples = motionBlurSamples
         self.motionBlurMaxSpread = motionBlurMaxSpread
         self.pointEdgeAntialiasing = pointEdgeAntialiasing
     }
+
+    /// Combinations that are *representable* but silently inert, as warnings.
+    ///
+    /// The rasteriser runs this once per configuration change and routes the
+    /// result through ``PointRasteriser/diagnostics`` (deduplicated, so a config
+    /// re-assigned every frame reports each warning once). Call it yourself if
+    /// you want to surface the same warnings in a settings UI.
+    ///
+    /// Deliberately **not** a lint suite: it only covers combinations where one
+    /// field provably cancels another, decidable from the configuration alone.
+    /// Things needing runtime context — `.nearestPoint` with more than one
+    /// visible cloud, ``enablePointRejection`` under an orthographic projection —
+    /// are reported by the rasteriser at the point it can actually see them.
+    public func validate() -> [PointRasteriserDiagnostic] {
+        var out: [PointRasteriserDiagnostic] = []
+        func warn(_ message: String) {
+            out.append(PointRasteriserDiagnostic(severity: .warning, pass: Self.diagnosticPass, message: message))
+        }
+
+        if !enableCLOD, lodBias != 0 || !enableLODDither {
+            warn("""
+            enableCLOD is false, so lodBias (\(lodBias)) and enableLODDither \
+            (\(enableLODDither)) do nothing — LODSelect writes a sentinel threshold \
+            that keeps every resident point regardless of level. Enable CLOD, or \
+            leave these at their defaults to say so.
+            """)
+        }
+
+        if pointEdgeAntialiasing, enableSimdAggregation {
+            warn("""
+            pointEdgeAntialiasing routes the color pass through its per-point loop, \
+            which bypasses the SIMD-aggregation fast path — enableSimdAggregation \
+            has no effect while edge antialiasing is on.
+            """)
+        }
+
+        if renderMode == .nearestPoint, pointEdgeAntialiasing {
+            warn("""
+            pointEdgeAntialiasing applies to the .highQualityAverage color pass only; \
+            .nearestPoint writes one winner per pixel and has no coverage to weight, \
+            so the flag is ignored in this render mode.
+            """)
+        }
+
+        return out
+    }
+
+    /// The `pass` tag ``validate()``'s diagnostics carry.
+    static let diagnosticPass = "Configuration"
 }

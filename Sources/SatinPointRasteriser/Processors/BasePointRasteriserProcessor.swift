@@ -8,11 +8,31 @@ import Satin
 /// bindings the standard path can't express (a buffer bound at a non-zero
 /// offset, or a `setBytes` scalar). Faithful port of Satin-ComputeRasteriser's
 /// `BaseComputeRasteriserProcessor`.
-open class BasePointRasteriserProcessor: ComputeProcessor {
+class BasePointRasteriserProcessor: ComputeProcessor {
     /// Hook for subclasses to bind resources the base bind path can't express
     /// (e.g. an `MTLBuffer` at a non-zero offset re-applied after the standard
     /// binding, which always uses offset 0, or a per-dispatch `setBytes`).
-    open func applyAdditionalBindings(_ computeEncoder: MTLComputeCommandEncoder) {}
+    func applyAdditionalBindings(_ computeEncoder: MTLComputeCommandEncoder) {}
+
+    // MARK: - Uniform push
+
+    /// Push **every** uniform this processor owns, in one place.
+    ///
+    /// Uniform values reach the kernel through Satin's name-keyed `set(_:_:)`,
+    /// which means a value that is never pushed is simply a dead knob with no
+    /// other signal. Each processor therefore declares its pushes exactly once,
+    /// here; ``setup()`` (below) and every property `didSet` both funnel through
+    /// this method, so the two can't drift apart when a uniform is added.
+    /// Subclasses override and call `super`.
+    func pushUniforms() {}
+
+    /// Re-pushes every uniform after Satin (re)builds the parameter group for a
+    /// freshly compiled shader — the values a processor was configured with
+    /// before its pipeline existed must survive a live shader reload.
+    override func setup() {
+        super.setup()
+        pushUniforms()
+    }
 
     // MARK: - Diagnostics
 

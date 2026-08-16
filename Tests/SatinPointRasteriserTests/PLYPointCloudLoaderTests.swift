@@ -359,7 +359,7 @@ private func appendLE(_ value: Float, to data: inout Data) {
 
         for localIndex in 0 ..< Int(batch.numPoints) {
             let pointIndex = Int(batch.firstPoint) + localIndex
-            let decoded = PackedPointCloudFixtures.decodePosition30Bit(pointIndex: pointIndex, batch: batch, packed: packed)
+            let decoded = PointCloudPacker.decodePosition30Bit(pointIndex: pointIndex, batch: batch, packed: packed)
             let original = packed.orderedPositions[pointIndex]
             let error = simd_length(decoded - original)
             #expect(error <= epsilon, "point \(pointIndex) decoded error \(error) exceeds epsilon \(epsilon)")
