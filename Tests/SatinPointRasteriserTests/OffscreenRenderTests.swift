@@ -1050,6 +1050,88 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     #expect(raised.green < 40, "raising the threshold past the tint alpha must restore occlusion (green=\(raised.green))")
 }
 
+// Parametrised over displacement because the sentinel could leak depth through
+// two INDEPENDENT holes: with a displacement pass active the plain path ran but
+// its sentinel check was gated on coverageMode (the hoist bug); without one the
+// tint-blind aggregated fast path ran instead (the anyFeature bug). Each
+// configuration exercises exactly one of them, so a refactor can't silently
+// restore either.
+@Test(arguments: [false, true]) func mixModeTintSentinelNeverOccludes(withDisplacement: Bool) {
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
+    gpuTestLock.lock(); defer { gpuTestLock.unlock() }
+
+    // Same two-plane setup as the coverage-mode test: red front, green behind,
+    // the front projecting strictly larger.
+    var positions: [SIMD3<Float>] = []
+    var colors: [SIMD4<Float>] = []
+    let n = 64
+    for (z, color) in [(Float(0.35), SIMD4<Float>(1, 0, 0, 1)), (Float(-0.35), SIMD4<Float>(0, 1, 0, 1))] {
+        for iy in 0 ..< n {
+            for ix in 0 ..< n {
+                let fx = Float(ix) / Float(n - 1) - 0.5
+                let fy = Float(iy) / Float(n - 1) - 0.5
+                positions.append(SIMD3<Float>(fx * 0.8, fy * 0.8, z))
+                colors.append(color)
+            }
+        }
+    }
+    let packed = PointCloudPacker.pack(positions: positions, colors: colors)
+
+    /// Mix-mode tint (`alphaIsCoverage = false`) that writes the discard
+    /// sentinel on the front (red) plane iff `discardFront`.
+    func run(discardFront: Bool) -> (green: Double, red: Double)? {
+        let url = writeKernel("""
+        kernel void computeTint(uint id [[thread_position_in_grid]], SCR_TINT_KERNEL_BUFFERS) {
+            RasterBatch batch; uint pointIndex; uint localOffset;
+            if (!scr_resolveTintThread(id, _scrInfo, batches, batch, pointIndex, localOffset)) return;
+            const float4 c = scr_decodeColorAt(pointIndex, colors);
+            tints[pointIndex] = float4(0.0, 0.0, 0.0, (c.r > 0.5 && \(discardFront)) ? -1.0 : 0.0);
+        }
+        """, "tint-sentinel-mix")
+        let s = RenderSession(device: device, packed: packed, width: 256, height: 256)
+        s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
+        s.rasteriser.configuration.enablePointRejection = false
+        s.rasteriser.configuration.enableLODDither = false
+        let tint = TintPass(rasteriser: s.rasteriser, kernelURL: url, live: false)
+        tint.alphaIsCoverage = false // mix mode: this is where the sentinel used to leak depth
+        var displacement: DisplacementPass?
+        if withDisplacement {
+            let dURL = writeKernel("""
+            kernel void computeDisplacement(uint id [[thread_position_in_grid]], SCR_DISPLACEMENT_KERNEL_BUFFERS) {
+                RasterBatch batch; uint pointIndex; uint localOffset;
+                if (!scr_resolveDisplacementThread(id, _scrInfo, batches, batch, pointIndex, localOffset)) return;
+                displacements[pointIndex] = float3(0.0, 0.0, 0.0);
+            }
+            """, "displacement-zero")
+            displacement = DisplacementPass(rasteriser: s.rasteriser, kernelURL: dURL, live: false)
+        }
+        guard let r = s.frame(camera: camera(s.context, width: 256, height: 256, position: [0, 0, 2.4]),
+                              preEncode: { cb in
+                                  displacement?.encode(commandBuffer: cb)
+                                  tint.encode(commandBuffer: cb)
+                              }) else { return nil }
+        var g = 0.0, red = 0.0, count = 0.0
+        for y in 98 ..< 158 { for x in 98 ..< 158 where r.alpha(x, y) > 0 {
+            let (pr, pg, _) = r.rgb(x, y); red += Double(pr); g += Double(pg); count += 1
+        }}
+        guard count > 1000 else { Issue.record("central block barely covered (\(count))"); return nil }
+        return (g / count, red / count)
+    }
+
+    // Baseline: no sentinels → the opaque front plane occludes, red dominates.
+    guard let solid = run(discardFront: false) else { return }
+    #expect(solid.red > 150, "front plane should dominate without sentinels (red=\(solid.red))")
+    #expect(solid.green < 40, "front plane must occlude the back plane (green=\(solid.green))")
+
+    // Sentinel the whole front plane: it must vanish AND stop occluding. With
+    // the depth pass honouring the sentinel only in coverage mode, the front
+    // plane still wrote depth here — an invisible occluder — and the centre
+    // block came back background-only (count guard trips) or black.
+    guard let dissolved = run(discardFront: true) else { return }
+    #expect(dissolved.green > 150, "sentinel-discarded front plane must reveal the plane behind it (green=\(dissolved.green))")
+    #expect(dissolved.red < 40, "sentinel-discarded points must not paint (red=\(dissolved.red))")
+}
+
 // MARK: - Slice 8a: slot-pool residency
 
 private func dataFrom<T>(_ arr: [T]) -> Data { arr.withUnsafeBytes { Data($0) } }

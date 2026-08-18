@@ -44,7 +44,10 @@ kernel void depthPassUpdate(
 ) {
     const uint count = lodStats[2];
     const bool coverageMode = (uniforms.applyTint != 0 && uniforms.tintAlphaIsCoverage != 0);
-    const bool anyFeature = (uniforms.applyDisplacement != 0) || coverageMode;
+    // Any active tint forces the plain path: the aggregated fast path never
+    // reads `tints`, so it cannot honour the discard sentinel (a < 0), which is
+    // legal in every tint mode. Mirrors the colour pass's anyFeature.
+    const bool anyFeature = (uniforms.applyDisplacement != 0) || (uniforms.applyTint != 0);
 
 #if PR_SIMD_AGGREGATION
     if (!anyFeature) {
@@ -104,14 +107,20 @@ kernel void depthPassUpdate(
         point += displacements[pointIndex];
         if (any(isnan(point))) { return; } // NaN displacement = drop the point
     }
-    // Translucent defocus: a point writes depth only while it is opaque enough to
-    // occlude. The discard sentinel (a < 0) never does, and neither does anything
-    // at/above the occlusion threshold (heavily defocused). Everything else
-    // settles the nearest-surface depth the colour pass tests OIT against, so
-    // opaque points still hide what is behind them.
-    if (coverageMode) {
+    // The discard sentinel (a < 0) drops the point in EVERY tint mode, matching
+    // the colour pass — a discarded point must never occlude. (Before this was
+    // hoisted out of the coverage branch, sentinel points under a mix-mode tint
+    // wrote depth but painted nothing: invisible occluders punching holes
+    // through whatever was behind them.)
+    //
+    // Translucent defocus (coverage mode only): a point writes depth only while
+    // it is opaque enough to occlude — nothing at/above the occlusion threshold
+    // does. Everything else settles the nearest-surface depth the colour pass
+    // tests OIT against, so opaque points still hide what is behind them.
+    if (uniforms.applyTint != 0) {
         const float tintAlpha = tints[pointIndex].a;
-        if (tintAlpha < 0.0 || tintAlpha >= uniforms.tintOcclusionThreshold) { return; }
+        if (tintAlpha < 0.0) { return; }
+        if (coverageMode && tintAlpha >= uniforms.tintOcclusionThreshold) { return; }
     }
 
     int2 pixelCoord; uint depth; float ndcZ;
