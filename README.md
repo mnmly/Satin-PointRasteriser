@@ -68,6 +68,15 @@ The package depends on Satin:
 .package(url: "https://github.com/Fabric-Project/Satin", exact: "20.0.0-Beta-1")
 ```
 
+The sources target Satin `main` at `77dbff5ab4c9f8c7f4c49a18b1a05aae7b48ca36` (render
+packets: draws throw and take a `FrameTime`, objects encode through
+`encode(in: EncodingContext)`), which has no release tag yet. Until it does, the root
+package must pin that revision; a root requirement overrides the `exact:` above:
+
+```swift
+.package(url: "https://github.com/Fabric-Project/Satin", revision: "77dbff5ab4c9f8c7f4c49a18b1a05aae7b48ca36")
+```
+
 ## Quickstart
 
 ```swift
@@ -88,14 +97,15 @@ rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
 // Per resize:
 rasteriser.resize(size: size, scaleFactor: scaleFactor)
 
-// Per frame, inside your Renderer's draw(renderPassDescriptor:commandBuffer:):
-renderer.draw(renderPassDescriptor: renderPassDescriptor, commandBuffer: commandBuffer, scene: scene, camera: camera)
-rasteriser.draw(renderPassDescriptor: renderPassDescriptor, commandBuffer: commandBuffer)
+// Per frame, inside your Renderer's draw(renderPassDescriptor:commandBuffer:) throws:
+try renderer.draw(frame: frameTime, renderPassDescriptor: renderPassDescriptor, commandBuffer: commandBuffer, scene: scene, camera: camera)
+try rasteriser.draw(renderPassDescriptor: renderPassDescriptor, commandBuffer: commandBuffer)
 ```
 
-`PointRasteriser` is a Satin `Object` — adding it to the scene drives its per-frame
-`update`/`encode` through `RenderEncoder.draw`; `draw(renderPassDescriptor:commandBuffer:)`
-composites the resolved cloud in a following pass, same two-call shape as the sibling.
+`PointRasteriser` is a Satin `Object` — adding it to the scene drives it each frame through
+`RenderEncoder.draw`, which calls its `encode(in:)` with the camera views and command
+buffer; `draw(renderPassDescriptor:commandBuffer:)` composites the resolved cloud in a
+following pass, same two-call shape as the sibling.
 
 Load a real point cloud:
 

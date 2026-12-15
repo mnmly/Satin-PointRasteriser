@@ -23,17 +23,29 @@ scene.add(rasteriser)
 Use it inside a Satin renderer, same two-call shape as the sibling:
 
 ```swift
-renderer.draw(
+try renderer.draw(
+    frame: frameTime,
     renderPassDescriptor: renderPassDescriptor,
     commandBuffer: commandBuffer,
     scene: scene,
     camera: camera
 )
 
-rasteriser.draw(
+try rasteriser.draw(
     renderPassDescriptor: renderPassDescriptor,
     commandBuffer: commandBuffer
 )
+```
+
+Both throw, as Satin's draws do (`SubmissionError`, GPU allocation failures). The
+composite loads the pass's colour and depth whatever the descriptor's load actions say,
+and falls back to the always-on-top overlay when the pass has no depth attachment.
+
+Outside a Satin scene (offscreen renders, benchmarks, tests), drive it yourself each frame:
+
+```swift
+rasteriser.update(renderContext: context, camera: camera, viewport: viewport, index: 0)
+try rasteriser.encode(commandBuffer)
 ```
 
 There is also a viewport-scoped composite for stereo / sub-rect offline rendering, which
@@ -41,7 +53,7 @@ forwards to Satin's `PostProcessEncoder.draw(viewports:)` (same depth-aware vs.
 always-on-top branching):
 
 ```swift
-rasteriser.draw(
+try rasteriser.draw(
     renderPassDescriptor: renderPassDescriptor,
     commandBuffer: commandBuffer,
     viewport: MTLViewport(originX: 0, originY: 0, width: 512, height: 512, znear: 0, zfar: 1)
@@ -201,7 +213,7 @@ another (`PointRasteriserConfiguration.validate()`, tagged `"Configuration"`, ru
 config change). All of those otherwise present as a black screen or a dead knob with no
 other signal.
 
-**`diagnostics.isEmpty` after the first `encode(_:)` means everything compiled and every
+**`diagnostics.isEmpty` after the first `encode(in:)` / `encode(_:)` means everything compiled and every
 uniform found its parameter.** Entries are oldest first, deduplicated (a given
 `(severity, pass, message)` is recorded once per rasteriser lifetime), and capped at 64.
 `onDiagnostic` fires once per unique diagnostic, on the thread that detected it — typically
@@ -683,7 +695,7 @@ public func pickPointIndex(
     in cloud: PointRasteriserPointCloud,
     camera: Camera,
     searchRadius: Int = 10
-) -> UInt32?
+) throws -> UInt32?
 ```
 
 Runs the nearest-winner pass for `cloud` off-screen on its own command buffer, **waits for
