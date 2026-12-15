@@ -46,7 +46,7 @@ private func renderOffscreen(
     use64BitAtomics: Bool? = nil,
     configure: (PointRasteriser) -> Void = { _ in },
     placeCamera: (PerspectiveCamera) -> Void
-) -> RenderResult? {
+) throws -> RenderResult? {
     let context = Context(device: device, sampleCount: 1, colorPixelFormat: .rgba8Unorm, depthPixelFormat: .depth32Float)
 
     let rasteriser = PointRasteriser(context: context, use64BitAtomics: use64BitAtomics)
@@ -67,7 +67,7 @@ private func renderOffscreen(
     rasteriser.update(renderContext: context, camera: camera, viewport: viewport, index: 0)
 
     guard let commandBuffer = context.commandQueue.makeCommandBuffer() else { return nil }
-    rasteriser.encode(commandBuffer)
+    try rasteriser.encode(commandBuffer)
 
     guard let outputTexture = rasteriser.outputTexture,
           let depthTexture = rasteriser.depthTexture,
@@ -111,11 +111,11 @@ private func renderOffscreen(
     )
 }
 
-@Test func offscreenRenderProducesVisibleCloud() {
+@Test func offscreenRenderProducesVisibleCloud() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
-    guard let result = renderOffscreen(
+    guard let result = try renderOffscreen(
         device: device, width: 256, height: 256, pointsPerAxis: 16,
         configure: { $0.configuration.pointSizing = .screenSpace(pixels: 6) },
         placeCamera: { $0.lookAt(target: .zero) }
@@ -161,11 +161,11 @@ private func renderOffscreen(
     #expect(checkedDepth, "no covered pixels to verify depth")
 }
 
-@Test func offscreenRenderCullsWhenCameraFacesAway() {
+@Test func offscreenRenderCullsWhenCameraFacesAway() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
-    guard let result = renderOffscreen(
+    guard let result = try renderOffscreen(
         device: device, width: 256, height: 256, pointsPerAxis: 16,
         placeCamera: { camera in
             // Camera at +z looking further along +z: the cube at the origin is
@@ -225,7 +225,7 @@ private extension RenderResult {
     }
 }
 
-@Test func pointRejectionRemovesFarPlaneLeakThroughGaps() {
+@Test func pointRejectionRemovesFarPlaneLeakThroughGaps() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let cloud = twoPlanesCloud()
@@ -237,10 +237,10 @@ private extension RenderResult {
         r.configuration.pointSizing = .screenSpace(pixels: 1)
     }
 
-    guard let off = renderOffscreen(device: device, width: 256, height: 256, packed: cloud, configure: { r in
+    guard let off = try renderOffscreen(device: device, width: 256, height: 256, packed: cloud, configure: { r in
         setup(r); r.configuration.enablePointRejection = false
     }, placeCamera: { $0.lookAt(target: .zero) }),
-    let on = renderOffscreen(device: device, width: 256, height: 256, packed: cloud, configure: { r in
+    let on = try renderOffscreen(device: device, width: 256, height: 256, packed: cloud, configure: { r in
         setup(r); r.configuration.enablePointRejection = true
     }, placeCamera: { $0.lookAt(target: .zero) }) else {
         Issue.record("failed to render two-plane scene")
@@ -276,7 +276,7 @@ private func sparsePlaneCloud(side: Int = 44) -> PackedPointCloud {
     return PointCloudPacker.pack(positions: positions, colors: colors, shuffleBatches: false)
 }
 
-@Test func holeFillExpandsCoverageAndAveragesColorAndDepth() {
+@Test func holeFillExpandsCoverageAndAveragesColorAndDepth() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let cloud = sparsePlaneCloud()
@@ -290,10 +290,10 @@ private func sparsePlaneCloud(side: Int = 44) -> PackedPointCloud {
         r.configuration.pointSizing = .screenSpace(pixels: 1)
     }
 
-    guard let off = renderOffscreen(device: device, width: 256, height: 256, packed: cloud, configure: { r in
+    guard let off = try renderOffscreen(device: device, width: 256, height: 256, packed: cloud, configure: { r in
         base(r); r.configuration.holeFillIterations = 0
     }, placeCamera: { $0.lookAt(target: .zero) }),
-    let on = renderOffscreen(device: device, width: 256, height: 256, packed: cloud, configure: { r in
+    let on = try renderOffscreen(device: device, width: 256, height: 256, packed: cloud, configure: { r in
         base(r); r.configuration.holeFillIterations = 3
     }, placeCamera: { $0.lookAt(target: .zero) }) else {
         Issue.record("failed to render sparse plane")
@@ -345,7 +345,7 @@ private func sparsePlaneCloud(side: Int = 44) -> PackedPointCloud {
 
 // MARK: - Slice 4: nearest-point mode (64-bit fast path vs portable fallback)
 
-@Test func nearestMode64BitMatchesPortableFallback() {
+@Test func nearestMode64BitMatchesPortableFallback() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     guard device.supportsFamily(.apple9) else { return } // 64-bit path unavailable
@@ -361,8 +361,8 @@ private func sparsePlaneCloud(side: Int = 44) -> PackedPointCloud {
         r.configuration.pointSizing = .screenSpace(pixels: 5)
     }
 
-    guard let fast = renderOffscreen(device: device, width: 256, height: 256, pointsPerAxis: 20, use64BitAtomics: true, configure: setup, placeCamera: place),
-          let slow = renderOffscreen(device: device, width: 256, height: 256, pointsPerAxis: 20, use64BitAtomics: false, configure: setup, placeCamera: place) else {
+    guard let fast = try renderOffscreen(device: device, width: 256, height: 256, pointsPerAxis: 20, use64BitAtomics: true, configure: setup, placeCamera: place),
+          let slow = try renderOffscreen(device: device, width: 256, height: 256, pointsPerAxis: 20, use64BitAtomics: false, configure: setup, placeCamera: place) else {
         Issue.record("failed to render nearest-mode images")
         return
     }
@@ -393,7 +393,7 @@ private func sparsePlaneCloud(side: Int = 44) -> PackedPointCloud {
 
 // MARK: - Slice 4: SIMD-group aggregation (identical images on vs off)
 
-@Test func simdAggregationProducesIdenticalImage() {
+@Test func simdAggregationProducesIdenticalImage() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
@@ -405,8 +405,8 @@ private func sparsePlaneCloud(side: Int = 44) -> PackedPointCloud {
         r.configuration.pointSizing = .screenSpace(pixels: 6)
     }
 
-    guard let on = renderOffscreen(device: device, width: 256, height: 256, pointsPerAxis: 24, configure: { r in base(r); r.configuration.enableSimdAggregation = true }, placeCamera: place),
-          let off = renderOffscreen(device: device, width: 256, height: 256, pointsPerAxis: 24, configure: { r in base(r); r.configuration.enableSimdAggregation = false }, placeCamera: place) else {
+    guard let on = try renderOffscreen(device: device, width: 256, height: 256, pointsPerAxis: 24, configure: { r in base(r); r.configuration.enableSimdAggregation = true }, placeCamera: place),
+          let off = try renderOffscreen(device: device, width: 256, height: 256, pointsPerAxis: 24, configure: { r in base(r); r.configuration.enableSimdAggregation = false }, placeCamera: place) else {
         Issue.record("failed to render simd-aggregation images")
         return
     }
@@ -446,12 +446,12 @@ private final class RenderSession {
     /// - Parameter preEncode: runs on the frame's command buffer BEFORE the
     ///   rasteriser update/encode (e.g. a Displacement/Tint pass, which may flip
     ///   config flags that `update` then reads).
-    func frame(camera: PerspectiveCamera, preEncode: ((MTLCommandBuffer) -> Void)? = nil) -> RenderResult? {
+    func frame(camera: PerspectiveCamera, preEncode: ((MTLCommandBuffer) -> Void)? = nil) throws -> RenderResult? {
         guard let cb = context.commandQueue.makeCommandBuffer() else { return nil }
         preEncode?(cb)
         let viewport = simd_float4(0, 0, Float(width), Float(height))
         rasteriser.update(renderContext: context, camera: camera, viewport: viewport, index: 0)
-        rasteriser.encode(cb)
+        try rasteriser.encode(cb)
         return readbackResult(device: context.device, rasteriser: rasteriser, cloud: cloud, width: width, height: height, commandBuffer: cb)
     }
 }
@@ -482,12 +482,12 @@ private func camera(_ context: Context, width: Int, height: Int, position: SIMD3
     return c
 }
 
-@Test func amortizedBudgetCoveringAllPointsMatchesFullSweep() {
+@Test func amortizedBudgetCoveringAllPointsMatchesFullSweep() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 20)
 
-    guard let ref = renderOffscreen(device: device, width: 256, height: 256, packed: packed, configure: { $0.configuration.pointSizing = .screenSpace(pixels: 5) }, placeCamera: { $0.lookAt(target: .zero) }) else {
+    guard let ref = try renderOffscreen(device: device, width: 256, height: 256, packed: packed, configure: { $0.configuration.pointSizing = .screenSpace(pixels: 5) }, placeCamera: { $0.lookAt(target: .zero) }) else {
         Issue.record("full-sweep reference failed"); return
     }
 
@@ -497,15 +497,15 @@ private func camera(_ context: Context, width: Int, height: Int, position: SIMD3
     session.rasteriser.configuration.lodPointsPerFrame = packed.pointCount * 2
     let cam = camera(session.context, width: 256, height: 256, position: [0, 0, 2.4])
 
-    _ = session.frame(camera: cam)
-    guard let f2 = session.frame(camera: cam) else { Issue.record("amortized frame failed"); return }
+    _ = try session.frame(camera: cam)
+    guard let f2 = try session.frame(camera: cam) else { Issue.record("amortized frame failed"); return }
     #expect(session.cloud.isDoubleBuffered, "amortization should allocate the second LOD set")
     #expect(f2.lodCount == ref.lodCount, "amortized count \(f2.lodCount) != full-sweep \(ref.lodCount)")
     #expect(f2.rgba == ref.rgba, "amortized (full budget) color differs from full sweep")
     #expect(f2.depth == ref.depth, "amortized (full budget) depth differs from full sweep")
 }
 
-@Test func amortizedQuarterBudgetPublishesCompletedSweepsAtomically() {
+@Test func amortizedQuarterBudgetPublishesCompletedSweepsAtomically() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     // Bigger cloud → more source batches → the sweep spans several frames.
@@ -518,7 +518,7 @@ private func camera(_ context: Context, width: Int, height: Int, position: SIMD3
     let camPos = SIMD3<Float>(0, 0, 2.4)
 
     // Full-sweep reference: bias 0 (all points).
-    guard let refBig = renderOffscreen(device: device, width: 256, height: 256, packed: packed, configure: { $0.configuration.pointSizing = .screenSpace(pixels: 5); $0.configuration.lodBias = 0 }, placeCamera: { c in c.position = camPos; c.lookAt(target: .zero) }) else {
+    guard let refBig = try renderOffscreen(device: device, width: 256, height: 256, packed: packed, configure: { $0.configuration.pointSizing = .screenSpace(pixels: 5); $0.configuration.lodBias = 0 }, placeCamera: { c in c.position = camPos; c.lookAt(target: .zero) }) else {
         Issue.record("reference failed"); return
     }
     let nBig = refBig.lodCount
@@ -529,7 +529,7 @@ private func camera(_ context: Context, width: Int, height: Int, position: SIMD3
     // the initial front set.
     session.rasteriser.configuration.lodBias = -8
     let cam = camera(session.context, width: 256, height: 256, position: camPos)
-    guard let imageSmall = session.frame(camera: cam) else { Issue.record("frame 0 failed"); return }
+    guard let imageSmall = try session.frame(camera: cam) else { Issue.record("frame 0 failed"); return }
     let nSmall = imageSmall.lodCount
     #expect(nSmall > 0 && nBig > nSmall, "expected the aggressive-CLOD selection to be a strict subset (\(nSmall) vs \(nBig))")
 
@@ -539,7 +539,7 @@ private func camera(_ context: Context, width: Int, height: Int, position: SIMD3
 
     var switchedFrame = -1
     for f in 1 ... 12 {
-        guard let r = session.frame(camera: cam) else { Issue.record("frame \(f) failed"); return }
+        guard let r = try session.frame(camera: cam) else { Issue.record("frame \(f) failed"); return }
         let count = session.cloud.lodCount
         // The published front count is only ever the old (nSmall) or the
         // newly-completed (nBig) value — never a partial/intermediate count.
@@ -559,32 +559,32 @@ private func camera(_ context: Context, width: Int, height: Int, position: SIMD3
     #expect(switchedFrame > 1, "sweep did not amortize across frames (switched at \(switchedFrame))")
 }
 
-@Test func restartLODSweepMidSweepStillCompletesCorrectly() {
+@Test func restartLODSweepMidSweepStillCompletesCorrectly() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 22)
 
-    guard let ref = renderOffscreen(device: device, width: 256, height: 256, packed: packed, configure: { $0.configuration.pointSizing = .screenSpace(pixels: 5) }, placeCamera: { c in c.position = [0, 0, 3.2]; c.lookAt(target: .zero) }) else {
+    guard let ref = try renderOffscreen(device: device, width: 256, height: 256, packed: packed, configure: { $0.configuration.pointSizing = .screenSpace(pixels: 5) }, placeCamera: { c in c.position = [0, 0, 3.2]; c.lookAt(target: .zero) }) else {
         Issue.record("reference failed"); return
     }
 
     let session = RenderSession(device: device, packed: packed, width: 256, height: 256)
     session.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     let camA = camera(session.context, width: 256, height: 256, position: [0, 0, 2.4])
-    _ = session.frame(camera: camA) // establish front
+    _ = try session.frame(camera: camA) // establish front
 
     session.rasteriser.configuration.lodPointsPerFrame = max(1, packed.pointCount / 5)
     let camB = camera(session.context, width: 256, height: 256, position: [0, 0, 3.2])
 
-    _ = session.frame(camera: camB)                 // partial sweep
-    _ = session.frame(camera: camB)                 // partial sweep
+    _ = try session.frame(camera: camB)                 // partial sweep
+    _ = try session.frame(camera: camB)                 // partial sweep
     session.rasteriser.restartLODSweep()            // abandon in-flight sweep
     #expect(session.cloud.sweepCursor == 0, "restart should reset the cursor")
 
     // Continue until a sweep completes; that completed image must be correct.
     var matched = false
     for _ in 0 ... 12 {
-        guard let r = session.frame(camera: camB) else { break }
+        guard let r = try session.frame(camera: camB) else { break }
         if r.rgba == ref.rgba { matched = true; break }
     }
     #expect(matched, "sweep after restart never produced the correct full-sweep image")
@@ -669,7 +669,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     return url
 }
 
-@Test func displacementShiftsRenderedCloud() {
+@Test func displacementShiftsRenderedCloud() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 20)
@@ -678,7 +678,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     // Undisplaced baseline.
     let base = RenderSession(device: device, packed: packed, width: 256, height: 256)
     base.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
-    guard let undisplaced = base.frame(camera: cam(base)) else { Issue.record("baseline failed"); return }
+    guard let undisplaced = try base.frame(camera: cam(base)) else { Issue.record("baseline failed"); return }
 
     // Constant +0.3 world-X displacement → cloud shifts right on screen.
     let url = writeKernel("""
@@ -691,7 +691,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     let s = RenderSession(device: device, packed: packed, width: 256, height: 256)
     s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     let disp = DisplacementPass(rasteriser: s.rasteriser, kernelURL: url, live: false)
-    guard let displaced = s.frame(camera: cam(s), preEncode: { disp.encode(commandBuffer: $0) }) else { Issue.record("displaced frame failed"); return }
+    guard let displaced = try s.frame(camera: cam(s), preEncode: { disp.encode(commandBuffer: $0) }) else { Issue.record("displaced frame failed"); return }
 
     #expect(s.rasteriser.isDisplacementActive, "DisplacementPass should claim the displacement slot")
     guard let c0 = undisplaced.coveredCentroid, let c1 = displaced.coveredCentroid else { Issue.record("no coverage"); return }
@@ -699,7 +699,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     #expect(abs(c1.y - c0.y) < 6, "displacement unexpectedly moved y (\(c0.y) -> \(c1.y))")
 }
 
-@Test func nanDisplacementCullsAllPoints() {
+@Test func nanDisplacementCullsAllPoints() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 16)
@@ -713,7 +713,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     let s = RenderSession(device: device, packed: packed, width: 256, height: 256)
     s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     let disp = DisplacementPass(rasteriser: s.rasteriser, kernelURL: url, live: false)
-    guard let r = s.frame(camera: camera(s.context, width: 256, height: 256, position: [0, 0, 2.4]), preEncode: { disp.encode(commandBuffer: $0) }) else { Issue.record("frame failed"); return }
+    guard let r = try s.frame(camera: camera(s.context, width: 256, height: 256, position: [0, 0, 2.4]), preEncode: { disp.encode(commandBuffer: $0) }) else { Issue.record("frame failed"); return }
     #expect(r.coveredPixelCount == 0, "NaN displacement should cull every point, got \(r.coveredPixelCount)")
 }
 
@@ -863,7 +863,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     #expect(leaked == 0, "\(leaked) non-resident points (unfilled tails / never-filled slots) were wrongly displaced")
 }
 
-@Test func tintReplaceDiscardAndPassthrough() {
+@Test func tintReplaceDiscardAndPassthrough() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 18)
@@ -872,9 +872,9 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     // Untinted baseline.
     let base = RenderSession(device: device, packed: packed, width: 256, height: 256)
     base.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
-    guard let untinted = base.frame(camera: place(base)) else { Issue.record("baseline failed"); return }
+    guard let untinted = try base.frame(camera: place(base)) else { Issue.record("baseline failed"); return }
 
-    func tintRun(_ body: String) -> RenderResult? {
+    func tintRun(_ body: String) throws -> RenderResult? {
         let url = writeKernel("""
         kernel void computeTint(uint id [[thread_position_in_grid]], SCR_TINT_KERNEL_BUFFERS) {
             RasterBatch batch; uint pointIndex; uint localOffset;
@@ -885,11 +885,11 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
         let s = RenderSession(device: device, packed: packed, width: 256, height: 256)
         s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
         let tint = TintPass(rasteriser: s.rasteriser, kernelURL: url, live: false)
-        return s.frame(camera: place(s), preEncode: { tint.encode(commandBuffer: $0) })
+        return try s.frame(camera: place(s), preEncode: { tint.encode(commandBuffer: $0) })
     }
 
     // Full replace with pure red (a = 1).
-    guard let red = tintRun("tints[pointIndex] = float4(1.0, 0.0, 0.0, 1.0);") else { Issue.record("red failed"); return }
+    guard let red = try tintRun("tints[pointIndex] = float4(1.0, 0.0, 0.0, 1.0);") else { Issue.record("red failed"); return }
     var reds = 0, covered = 0
     for y in 0 ..< red.height { for x in 0 ..< red.width where red.alpha(x, y) > 0 {
         covered += 1; let (r, g, b) = red.rgb(x, y); if r > 200, g < 60, b < 60 { reds += 1 }
@@ -897,15 +897,15 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     #expect(covered > 100 && Float(reds) / Float(covered) > 0.9, "full-replace tint not mostly red (\(reds)/\(covered))")
 
     // Discard sentinel (a < 0) → zero coverage.
-    guard let discarded = tintRun("tints[pointIndex] = float4(0.0, 0.0, 0.0, -1.0);") else { Issue.record("discard failed"); return }
+    guard let discarded = try tintRun("tints[pointIndex] = float4(0.0, 0.0, 0.0, -1.0);") else { Issue.record("discard failed"); return }
     #expect(discarded.coveredPixelCount == 0, "discard tint should be fully transparent, got \(discarded.coveredPixelCount)")
 
     // Pass-through (a = 0) → identical to untinted.
-    guard let passthrough = tintRun("tints[pointIndex] = float4(1.0, 1.0, 1.0, 0.0);") else { Issue.record("passthrough failed"); return }
+    guard let passthrough = try tintRun("tints[pointIndex] = float4(1.0, 1.0, 1.0, 0.0);") else { Issue.record("passthrough failed"); return }
     #expect(passthrough.rgba == untinted.rgba, "a==0 tint should match the untinted image")
 }
 
-@Test func pickReturnsSourceIndexOfPointAtCursor() {
+@Test func pickReturnsSourceIndexOfPointAtCursor() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 12)
@@ -914,7 +914,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     let cam = camera(s.context, width: 256, height: 256, position: [0, 0, 2.4])
 
     // Render once so the front LOD set is populated.
-    _ = s.frame(camera: cam)
+    _ = try s.frame(camera: cam)
 
     // Target the front-most point (max z → nearest the +z camera) so it is the
     // depth winner at its own screen pixel and picking is unambiguous.
@@ -923,7 +923,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     let clip = (cam.projectionMatrix * cam.viewMatrix) * SIMD4<Float>(worldPos, 1)
     let ndc = SIMD2<Float>(clip.x / clip.w, clip.y / clip.w)
 
-    guard let picked = s.rasteriser.pickPointIndex(atNDC: ndc, in: s.cloud, camera: cam, searchRadius: 8) else {
+    guard let picked = try s.rasteriser.pickPointIndex(atNDC: ndc, in: s.cloud, camera: cam, searchRadius: 8) else {
         Issue.record("pick returned nil"); return
     }
     // The returned pack-order index must decode (via orderedPositions) to a point
@@ -932,7 +932,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     #expect(simd_distance(pickedPos, worldPos) < 0.2, "picked \(picked) at \(pickedPos) far from target \(worldPos)")
 }
 
-@Test func motionBlurIncreasesCoverageAndOITAlphaInRange() {
+@Test func motionBlurIncreasesCoverageAndOITAlphaInRange() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 20)
@@ -940,20 +940,20 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     // Motion blur: the SAME camera moved between frames yields nonzero screen
     // velocity (prev-VP is keyed per camera identity), so with motionBlur>0 the
     // smear should cover strictly more pixels than without.
-    func run(motionBlur: Float) -> Int {
+    func run(motionBlur: Float) throws -> Int {
         let s = RenderSession(device: device, packed: packed, width: 256, height: 256)
         s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 3)
         s.rasteriser.configuration.enablePointRejection = false
         s.rasteriser.configuration.motionBlur = motionBlur
         s.rasteriser.configuration.motionBlurMaxSpread = 64
         let cam = camera(s.context, width: 256, height: 256, position: [0, 0, 2.4])
-        _ = s.frame(camera: cam)                 // frame 1 establishes prevTransform
+        _ = try s.frame(camera: cam)                 // frame 1 establishes prevTransform
         cam.position = [0.6, 0.3, 2.4]           // move the SAME camera
         cam.lookAt(target: .zero)
-        return s.frame(camera: cam)?.coveredPixelCount ?? 0
+        return try s.frame(camera: cam)?.coveredPixelCount ?? 0
     }
-    let still = run(motionBlur: 0)
-    let smeared = run(motionBlur: 1.0)
+    let still = try run(motionBlur: 0)
+    let smeared = try run(motionBlur: 1.0)
     #expect(still > 0 && smeared > still, "motion blur did not increase coverage (still=\(still) smeared=\(smeared))")
 
     // OIT: a translucent tint (coverage mode) should resolve alpha strictly in (0,1).
@@ -968,7 +968,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 3)
     let tint = TintPass(rasteriser: s.rasteriser, kernelURL: url, live: false)
     tint.alphaIsCoverage = true
-    guard let r = s.frame(camera: camera(s.context, width: 256, height: 256, position: [0, 0, 2.4]), preEncode: { tint.encode(commandBuffer: $0) }) else { Issue.record("oit frame failed"); return }
+    guard let r = try s.frame(camera: camera(s.context, width: 256, height: 256, position: [0, 0, 2.4]), preEncode: { tint.encode(commandBuffer: $0) }) else { Issue.record("oit frame failed"); return }
     #expect(s.rasteriser.isTintAlphaCoverage, "alphaIsCoverage should carry with the tint slot claim")
     #expect(r.coveredPixelCount > 0, "OIT produced no coverage")
     // Weighted-blended OIT (α = 1 − e^(−Σα)): thin coverage resolves to a partial
@@ -981,7 +981,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
 /// Coverage-mode OIT must still be occluded by opaque points: a red plane in
 /// front of a green one hides it while its tint alpha is below
 /// ``TintPass/occlusionThreshold``, and stops hiding it above.
-@Test func coverageModeOITIsOccludedByOpaquePoints() {
+@Test func coverageModeOITIsOccludedByOpaquePoints() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
@@ -1006,7 +1006,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     /// Render with a coverage-mode tint that gives the *front* (red) plane
     /// `frontAlpha` and the back (green) plane 0. Returns the mean green and red
     /// over a central block that both planes project onto.
-    func run(frontAlpha: Float, threshold: Float) -> (green: Double, red: Double)? {
+    func run(frontAlpha: Float, threshold: Float) throws -> (green: Double, red: Double)? {
         let url = writeKernel("""
         kernel void computeTint(uint id [[thread_position_in_grid]], SCR_TINT_KERNEL_BUFFERS) {
             RasterBatch batch; uint pointIndex; uint localOffset;
@@ -1022,7 +1022,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
         let tint = TintPass(rasteriser: s.rasteriser, kernelURL: url, live: false)
         tint.alphaIsCoverage = true
         tint.occlusionThreshold = threshold
-        guard let r = s.frame(camera: camera(s.context, width: 256, height: 256, position: [0, 0, 2.4]),
+        guard let r = try s.frame(camera: camera(s.context, width: 256, height: 256, position: [0, 0, 2.4]),
                               preEncode: { tint.encode(commandBuffer: $0) }) else { return nil }
         #expect(s.rasteriser.tintOcclusionThreshold == threshold, "occlusionThreshold should carry with the tint slot claim")
         var g = 0.0, red = 0.0, count = 0.0
@@ -1035,18 +1035,18 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
 
     // Opaque front (alpha 0 < 0.5): it writes depth and the OIT accumulation is
     // depth-tested down to the front surface → red only, no green bleed-through.
-    guard let opaque = run(frontAlpha: 0.0, threshold: 0.5) else { return }
+    guard let opaque = try run(frontAlpha: 0.0, threshold: 0.5) else { return }
     #expect(opaque.red > 150, "front plane should dominate when opaque (red=\(opaque.red))")
     #expect(opaque.green < 40, "opaque front plane must occlude the plane behind it (green=\(opaque.green))")
 
     // Defocused front (alpha 0.9 >= 0.5): it stops writing depth, so the green
     // plane settles the depth and both accumulate → green comes through.
-    guard let translucent = run(frontAlpha: 0.9, threshold: 0.5) else { return }
+    guard let translucent = try run(frontAlpha: 0.9, threshold: 0.5) else { return }
     #expect(translucent.green > opaque.green + 60,
             "above the threshold the front plane must stop occluding (green \(opaque.green) → \(translucent.green))")
 
     // Same alpha, threshold raised above it → occluding again.
-    guard let raised = run(frontAlpha: 0.9, threshold: 1.0) else { return }
+    guard let raised = try run(frontAlpha: 0.9, threshold: 1.0) else { return }
     #expect(raised.green < 40, "raising the threshold past the tint alpha must restore occlusion (green=\(raised.green))")
 }
 
@@ -1056,7 +1056,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
 // tint-blind aggregated fast path ran instead (the anyFeature bug). Each
 // configuration exercises exactly one of them, so a refactor can't silently
 // restore either.
-@Test(arguments: [false, true]) func mixModeTintSentinelNeverOccludes(withDisplacement: Bool) {
+@Test(arguments: [false, true]) func mixModeTintSentinelNeverOccludes(withDisplacement: Bool) throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
@@ -1079,7 +1079,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
 
     /// Mix-mode tint (`alphaIsCoverage = false`) that writes the discard
     /// sentinel on the front (red) plane iff `discardFront`.
-    func run(discardFront: Bool) -> (green: Double, red: Double)? {
+    func run(discardFront: Bool) throws -> (green: Double, red: Double)? {
         let url = writeKernel("""
         kernel void computeTint(uint id [[thread_position_in_grid]], SCR_TINT_KERNEL_BUFFERS) {
             RasterBatch batch; uint pointIndex; uint localOffset;
@@ -1105,7 +1105,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
             """, "displacement-zero")
             displacement = DisplacementPass(rasteriser: s.rasteriser, kernelURL: dURL, live: false)
         }
-        guard let r = s.frame(camera: camera(s.context, width: 256, height: 256, position: [0, 0, 2.4]),
+        guard let r = try s.frame(camera: camera(s.context, width: 256, height: 256, position: [0, 0, 2.4]),
                               preEncode: { cb in
                                   displacement?.encode(commandBuffer: cb)
                                   tint.encode(commandBuffer: cb)
@@ -1119,7 +1119,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     }
 
     // Baseline: no sentinels → the opaque front plane occludes, red dominates.
-    guard let solid = run(discardFront: false) else { return }
+    guard let solid = try run(discardFront: false) else { return }
     #expect(solid.red > 150, "front plane should dominate without sentinels (red=\(solid.red))")
     #expect(solid.green < 40, "front plane must occlude the back plane (green=\(solid.green))")
 
@@ -1127,7 +1127,7 @@ private func writeKernel(_ source: String, _ name: String) -> URL {
     // the depth pass honouring the sentinel only in coverage mode, the front
     // plane still wrote depth here — an invisible occluder — and the centre
     // block came back background-only (count guard trips) or black.
-    guard let dissolved = run(discardFront: true) else { return }
+    guard let dissolved = try run(discardFront: true) else { return }
     #expect(dissolved.green > 150, "sentinel-discarded front plane must reveal the plane behind it (green=\(dissolved.green))")
     #expect(dissolved.red < 40, "sentinel-discarded points must not paint (red=\(dissolved.red))")
 }
@@ -1148,7 +1148,7 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
     return cloud
 }
 
-@Test func slotPoolAddBatchesRendersIdenticallyToWholesale() {
+@Test func slotPoolAddBatchesRendersIdenticallyToWholesale() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     // Dither off: the CLOD keep-test hashes the point index, which differs between
@@ -1163,7 +1163,7 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
     cfg(pool.rasteriser)
 
     let cam = { (s: RenderSession) in camera(s.context, width: 256, height: 256, position: [0.8, 0.6, 2.2]) }
-    guard let w = wholesale.frame(camera: cam(wholesale)), let p = pool.frame(camera: cam(pool)) else {
+    guard let w = try wholesale.frame(camera: cam(wholesale)), let p = try pool.frame(camera: cam(pool)) else {
         Issue.record("render failed"); return
     }
     #expect(pool.cloud.isSlotPool && pool.cloud.residentBatchCount == packed.batchCount)
@@ -1173,7 +1173,7 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
     #expect(w.depth == p.depth, "slot-pool depth differs from wholesale")
 }
 
-@Test func removeBatchesRemovesTheirPointsFromNextRender() {
+@Test func removeBatchesRemovesTheirPointsFromNextRender() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 40) // several batches
@@ -1188,19 +1188,19 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
     s.rasteriser.configuration.enableLODDither = false
     let cam = camera(s.context, width: 256, height: 256, position: [0, 0, 2.4])
 
-    guard let full = s.frame(camera: cam) else { Issue.record("full failed"); return }
+    guard let full = try s.frame(camera: cam) else { Issue.record("full failed"); return }
     let fullCount = s.cloud.lodCount
     #expect(fullCount > 0 && full.coveredPixelCount > 0)
 
     // Remove half the batches → next full-sweep render drops their points.
     s.cloud.removeBatches(slots: Array(slots.prefix(slots.count / 2)))
     #expect(s.cloud.residentBatchCount == packed.batchCount - slots.count / 2)
-    guard let reduced = s.frame(camera: cam) else { Issue.record("reduced failed"); return }
+    guard let reduced = try s.frame(camera: cam) else { Issue.record("reduced failed"); return }
     #expect(s.cloud.lodCount < fullCount, "lodCount did not drop after removeBatches (\(s.cloud.lodCount) vs \(fullCount))")
     #expect(reduced.coveredPixelCount < full.coveredPixelCount, "coverage did not drop after removeBatches")
 }
 
-@Test func emptyAndNeverPopulatedSlotsAreInert() {
+@Test func emptyAndNeverPopulatedSlotsAreInert() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     // A pool with capacity but no resident batches renders nothing and never crashes.
@@ -1209,19 +1209,19 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
     }
     s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     let cam = camera(s.context, width: 256, height: 256, position: [0, 0, 2.4])
-    guard let empty = s.frame(camera: cam) else { Issue.record("empty render failed"); return }
+    guard let empty = try s.frame(camera: cam) else { Issue.record("empty render failed"); return }
     #expect(s.cloud.residentBatchCount == 0 && s.cloud.residentPointCount == 0)
     #expect(empty.lodCount == 0 && empty.coveredPixelCount == 0, "empty pool should render nothing")
 
     // Populate a few scattered slots; the still-empty slots must stay inert.
     let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 12)
     try! s.cloud.addBatches(positionsXYZLow: dataFrom(packed.xyzLow), positionsXYZMed: dataFrom(packed.xyzMed), positionsXYZHigh: dataFrom(packed.xyzHigh), colors: dataFrom(packed.colors), levels: Data(packed.levels), batches: packed.batches)
-    guard let populated = s.frame(camera: cam) else { Issue.record("populated render failed"); return }
+    guard let populated = try s.frame(camera: cam) else { Issue.record("populated render failed"); return }
     #expect(populated.lodCount > 0 && populated.lodCount <= packed.pointCount, "lodCount \(populated.lodCount)")
     #expect(populated.coveredPixelCount > 0)
 }
 
-@Test func addBatchesMidAmortizedSweepJoinsALaterSweepWithoutPartial() {
+@Test func addBatchesMidAmortizedSweepJoinsALaterSweepWithoutPartial() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 48) // 11 batches
@@ -1245,7 +1245,7 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
 
     // Add group A, full-sweep once to establish the front set (count Na).
     try! s.cloud.addBatches(positionsXYZLow: lo, positionsXYZMed: me, positionsXYZHigh: hi, colors: co, levels: le, batches: groupA)
-    _ = s.frame(camera: cam)
+    _ = try s.frame(camera: cam)
     let na = s.cloud.lodCount
     #expect(na > 0)
 
@@ -1256,7 +1256,7 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
 
     var reachedFull = false
     for f in 1 ... 12 {
-        _ = s.frame(camera: cam)
+        _ = try s.frame(camera: cam)
         let count = s.cloud.lodCount
         // Published front count is only ever Na (stale) or the final full count —
         // never a partial mix, even though group B is being swept in.
@@ -1270,7 +1270,7 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
 
 // MARK: - LOD capacity / overflow (bugfix)
 
-@Test func lodCapacityBelowSelectionOverflowsAndClampsExactly() {
+@Test func lodCapacityBelowSelectionOverflowsAndClampsExactly() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 24) // 13824 points
@@ -1279,7 +1279,7 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
     // Unrestricted (default capacity = full source count): no overflow, full selection.
     let full = RenderSession(device: device, packed: packed, width: 256, height: 256)
     full.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
-    guard let fullR = full.frame(camera: place(full)) else { Issue.record("full render failed"); return }
+    guard let fullR = try full.frame(camera: place(full)) else { Issue.record("full render failed"); return }
     #expect(full.cloud.lodOverflow == 0, "default capacity should never overflow (got \(full.cloud.lodOverflow))")
     #expect(full.cloud.lodOverflowed == false)
     let fullCount = full.cloud.lodCount
@@ -1291,7 +1291,7 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
         PointRasteriserPointCloud(context: $0, packed: packed, lodCapacity: cap)
     }
     restricted.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
-    guard let restrictedR = restricted.frame(camera: place(restricted)) else { Issue.record("restricted render failed"); return }
+    guard let restrictedR = try restricted.frame(camera: place(restricted)) else { Issue.record("restricted render failed"); return }
     #expect(restricted.cloud.lodOverflowed, "capacity below selection should overflow")
     #expect(restricted.cloud.lodOverflow > 0)
     #expect(restricted.cloud.lodCount == cap, "clamped count \(restricted.cloud.lodCount) != capacity \(cap)")
@@ -1333,7 +1333,7 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
 
     rasteriser.update(renderContext: context, camera: cam, viewport: simd_float4(0, 0, 512, 512), index: 0)
     guard let cb = context.commandQueue.makeCommandBuffer() else { Issue.record("no cb"); return }
-    rasteriser.encode(cb)
+    try rasteriser.encode(cb)
     cb.commit()
     cb.waitUntilCompleted()
 
@@ -1345,7 +1345,7 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
 
 // MARK: - Full-sweep LODSelect skip (static-scene optimization)
 
-@Test func lodSelectSkipsWhenNothingChangesAndRendersBitIdentically() {
+@Test func lodSelectSkipsWhenNothingChangesAndRendersBitIdentically() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 20)
@@ -1354,12 +1354,12 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
     let cam = camera(s.context, width: 256, height: 256, position: [1, 0.6, 2.2])
 
     // Frame 1: first select runs (no front data yet).
-    guard let f1 = s.frame(camera: cam) else { Issue.record("f1 failed"); return }
+    guard let f1 = try s.frame(camera: cam) else { Issue.record("f1 failed"); return }
     #expect(s.rasteriser.lodSelectRanLastFrame == 1 && s.rasteriser.lodSelectSkippedLastFrame == 0, "first frame should run select")
 
     // Frames 2..4: nothing changed → skip, and render bit-identically.
     for f in 2 ... 4 {
-        guard let fr = s.frame(camera: cam) else { Issue.record("f\(f) failed"); return }
+        guard let fr = try s.frame(camera: cam) else { Issue.record("f\(f) failed"); return }
         #expect(s.rasteriser.lodSelectSkippedLastFrame == 1 && s.rasteriser.lodSelectRanLastFrame == 0, "frame \(f) should skip select")
         #expect(fr.rgba == f1.rgba, "skipped frame \(f) color differs from the selected frame")
         #expect(fr.depth == f1.depth, "skipped frame \(f) depth differs")
@@ -1367,47 +1367,47 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
     }
 }
 
-@Test func lodSelectReRunsOnCameraMove() {
+@Test func lodSelectReRunsOnCameraMove() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let s = RenderSession(device: device, packed: PointCloudFixtures.cubeGrid(pointsPerAxis: 18), width: 256, height: 256)
     s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     let cam = camera(s.context, width: 256, height: 256, position: [0, 0, 2.4])
-    _ = s.frame(camera: cam)                                   // run
-    _ = s.frame(camera: cam)
+    _ = try s.frame(camera: cam)                                   // run
+    _ = try s.frame(camera: cam)
     #expect(s.rasteriser.lodSelectSkippedLastFrame == 1, "static frame skips")
     cam.position = [0.5, 0.3, 2.4]; cam.lookAt(target: .zero)  // move
-    _ = s.frame(camera: cam)
+    _ = try s.frame(camera: cam)
     #expect(s.rasteriser.lodSelectRanLastFrame == 1, "camera move should re-run select")
 }
 
-@Test func lodSelectReRunsOnEachSelectionAffectingConfigToggle() {
+@Test func lodSelectReRunsOnEachSelectionAffectingConfigToggle() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let s = RenderSession(device: device, packed: PointCloudFixtures.cubeGrid(pointsPerAxis: 18), width: 256, height: 256)
     s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     let cam = camera(s.context, width: 256, height: 256, position: [0, 0, 2.4])
 
-    func settleThenToggle(_ mutate: (inout PointRasteriserConfiguration) -> Void, _ name: String) {
-        _ = s.frame(camera: cam); _ = s.frame(camera: cam)
+    func settleThenToggle(_ mutate: (inout PointRasteriserConfiguration) -> Void, _ name: String) throws {
+        _ = try s.frame(camera: cam); _ = try s.frame(camera: cam)
         #expect(s.rasteriser.lodSelectSkippedLastFrame == 1, "\(name): should be settled/skipping before toggle")
         var cfg = s.rasteriser.configuration; mutate(&cfg); s.rasteriser.configuration = cfg
-        _ = s.frame(camera: cam)
+        _ = try s.frame(camera: cam)
         #expect(s.rasteriser.lodSelectRanLastFrame == 1, "\(name): toggle should re-run select")
     }
-    settleThenToggle({ $0.enableCLOD.toggle() }, "enableCLOD")
-    settleThenToggle({ $0.lodBias += 1 }, "lodBias")
-    settleThenToggle({ $0.enableLODDither.toggle() }, "enableLODDither")
+    try settleThenToggle({ $0.enableCLOD.toggle() }, "enableCLOD")
+    try settleThenToggle({ $0.lodBias += 1 }, "lodBias")
+    try settleThenToggle({ $0.enableLODDither.toggle() }, "enableLODDither")
 
     // A NON-selection config (point size is raster-side) must NOT invalidate.
-    _ = s.frame(camera: cam); _ = s.frame(camera: cam)
+    _ = try s.frame(camera: cam); _ = try s.frame(camera: cam)
     #expect(s.rasteriser.lodSelectSkippedLastFrame == 1)
     var cfg = s.rasteriser.configuration; cfg.pointSizing = .screenSpace(pixels: 9); s.rasteriser.configuration = cfg
-    _ = s.frame(camera: cam)
+    _ = try s.frame(camera: cam)
     #expect(s.rasteriser.lodSelectSkippedLastFrame == 1, "point size is raster-side and must not re-run select")
 }
 
-@Test func lodSelectReRunsOnCloudMutationAndWorldTransform() {
+@Test func lodSelectReRunsOnCloudMutationAndWorldTransform() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 16)
@@ -1422,21 +1422,21 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
     }
     s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 5)
     let cam = camera(s.context, width: 256, height: 256, position: [0, 0, 2.4])
-    _ = s.frame(camera: cam); _ = s.frame(camera: cam)
+    _ = try s.frame(camera: cam); _ = try s.frame(camera: cam)
     #expect(s.rasteriser.lodSelectSkippedLastFrame == 1, "settled")
 
     // Content mutation (add one more batch) → contentGeneration bump → re-run.
     let gen = s.cloud.contentGeneration
     s.cloud.removeBatches(slots: [0])
     #expect(s.cloud.contentGeneration != gen, "removeBatches must bump contentGeneration")
-    _ = s.frame(camera: cam)
+    _ = try s.frame(camera: cam)
     #expect(s.rasteriser.lodSelectRanLastFrame == 1, "cloud mutation should re-run select")
 
     // Settle, then change the cloud's world transform → re-run.
-    _ = s.frame(camera: cam)
+    _ = try s.frame(camera: cam)
     #expect(s.rasteriser.lodSelectSkippedLastFrame == 1, "settled after mutation")
     s.cloud.position = [0.3, 0, 0]
-    _ = s.frame(camera: cam)
+    _ = try s.frame(camera: cam)
     #expect(s.rasteriser.lodSelectRanLastFrame == 1, "world transform change should re-run select")
     _ = (extraLo, extraMe, extraHi, extraCo, extraLe) // silence unused (kept for symmetry)
 }
@@ -1503,7 +1503,7 @@ private func dumpPNG(_ r: RenderResult, to url: URL) -> Bool {
 ///   - rejection ON, tol = 0  → reproduces the bug (same-surface plateau borders
 ///                              carved into a rim)
 ///   - rejection ON, tol = default 0.01 → the fix (rim suppressed)
-@Test func pointRejectionDoesNotCarveFlatSurfaceRims() {
+@Test func pointRejectionDoesNotCarveFlatSurfaceRims() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let cloud = tiltedWhiteGridCloud()
@@ -1519,13 +1519,13 @@ private func dumpPNG(_ r: RenderResult, to url: URL) -> Bool {
         r.configuration.pointSizing = .screenSpace(pixels: 40)
     }
 
-    guard let off = renderOffscreen(device: device, width: 512, height: 512, packed: cloud, configure: { r in
+    guard let off = try renderOffscreen(device: device, width: 512, height: 512, packed: cloud, configure: { r in
         base(r); r.configuration.enablePointRejection = false
     }, placeCamera: { $0.lookAt(target: .zero) }),
-    let bug = renderOffscreen(device: device, width: 512, height: 512, packed: cloud, configure: { r in
+    let bug = try renderOffscreen(device: device, width: 512, height: 512, packed: cloud, configure: { r in
         base(r); r.configuration.enablePointRejection = true; r.configuration.depthTolerance = 0
     }, placeCamera: { $0.lookAt(target: .zero) }),
-    let fixed = renderOffscreen(device: device, width: 512, height: 512, packed: cloud, configure: { r in
+    let fixed = try renderOffscreen(device: device, width: 512, height: 512, packed: cloud, configure: { r in
         base(r); r.configuration.enablePointRejection = true; r.configuration.depthTolerance = 0.01
     }, placeCamera: { $0.lookAt(target: .zero) }) else {
         Issue.record("failed to render tilted white grid")
@@ -1557,7 +1557,7 @@ private func dumpPNG(_ r: RenderResult, to url: URL) -> Bool {
 /// (b) The tolerance skip must NOT disable genuine occlusion rejection: two
 /// surfaces separated by depth far larger than depthTolerance still get the
 /// leaking-far-plane pixels carved. Guards against the fix skipping everything.
-@Test func pointRejectionStillCarvesGenuineOcclusionWithTolerance() {
+@Test func pointRejectionStillCarvesGenuineOcclusionWithTolerance() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let cloud = twoPlanesCloud()
@@ -1570,10 +1570,10 @@ private func dumpPNG(_ r: RenderResult, to url: URL) -> Bool {
         // far beyond it, so the same-surface skip must not exempt the leak.
     }
 
-    guard let off = renderOffscreen(device: device, width: 256, height: 256, packed: cloud, configure: { r in
+    guard let off = try renderOffscreen(device: device, width: 256, height: 256, packed: cloud, configure: { r in
         setup(r); r.configuration.enablePointRejection = false
     }, placeCamera: { $0.lookAt(target: .zero) }),
-    let on = renderOffscreen(device: device, width: 256, height: 256, packed: cloud, configure: { r in
+    let on = try renderOffscreen(device: device, width: 256, height: 256, packed: cloud, configure: { r in
         setup(r); r.configuration.enablePointRejection = true
     }, placeCamera: { $0.lookAt(target: .zero) }) else {
         Issue.record("failed to render two-plane occlusion scene")
@@ -1623,20 +1623,20 @@ private func dumpCompositedPNG(_ r: RenderResult, named name: String) {
 /// A single large screen-space disc: with edge AA off the silhouette is a hard
 /// binary circle (every covered pixel fully opaque); with it on the outer ring
 /// gains fractional coverage (partial alpha) while the interior stays opaque.
-@Test func edgeAntialiasingSoftensDiscSilhouette() {
+@Test func edgeAntialiasingSoftensDiscSilhouette() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
     let cloud = singlePointCloud()
-    func render(_ aa: Bool) -> RenderResult? {
-        renderOffscreen(device: device, width: 128, height: 128, packed: cloud, configure: { r in
+    func render(_ aa: Bool) throws -> RenderResult? {
+        try renderOffscreen(device: device, width: 128, height: 128, packed: cloud, configure: { r in
             r.configuration.enableCLOD = false
             r.configuration.pointSizing = .screenSpace(pixels: 40) // radius clamps to 16 → ~33px disc
             r.configuration.pointEdgeAntialiasing = aa
         }, placeCamera: { $0.lookAt(target: .zero) })
     }
 
-    guard let off = render(false), let on = render(true) else {
+    guard let off = try render(false), let on = try render(true) else {
         Issue.record("failed to render single-point scene"); return
     }
 

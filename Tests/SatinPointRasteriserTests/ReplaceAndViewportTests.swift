@@ -81,11 +81,11 @@ private final class ReplaceHarness {
         camera.lookAt(target: .zero)
     }
 
-    func render() -> RGBAImage? {
+    func render() throws -> RGBAImage? {
         let viewport = simd_float4(0, 0, Float(width), Float(height))
         rasteriser.update(renderContext: context, camera: camera, viewport: viewport, index: 0)
         guard let cb = context.commandQueue.makeCommandBuffer() else { return nil }
-        rasteriser.encode(cb)
+        try rasteriser.encode(cb)
         guard let out = rasteriser.outputTexture,
               let staging = device.makeBuffer(length: width * height * 4, options: .storageModeShared),
               let blit = cb.makeBlitCommandEncoder() else { return nil }
@@ -102,7 +102,7 @@ private final class ReplaceHarness {
 }
 
 // (a) identity — replace renders new data on the SAME instance; gen strictly ↑.
-@Test func replaceKeepsIdentityAndRendersNewContent() {
+@Test func replaceKeepsIdentityAndRendersNewContent() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let h = ReplaceHarness(device: device)
@@ -112,7 +112,7 @@ private final class ReplaceHarness {
     let identity = ObjectIdentifier(cloud)
     h.rasteriser.addPointCloud(cloud)
 
-    guard let before = h.render() else { Issue.record("render 1 failed"); return }
+    guard let before = try h.render() else { Issue.record("render 1 failed"); return }
     let gen0 = cloud.contentGeneration
     #expect(before.dominantCounts().red > 0, "expected red before replace")
 
@@ -122,14 +122,14 @@ private final class ReplaceHarness {
     #expect(cloud.contentGeneration > gen0, "replace must bump contentGeneration")
     #expect(ObjectIdentifier(cloud) == identity, "replace must preserve object identity")
 
-    guard let after = h.render() else { Issue.record("render 2 failed"); return }
+    guard let after = try h.render() else { Issue.record("render 2 failed"); return }
     let counts = after.dominantCounts()
     #expect(counts.green > 0, "expected green after replace")
     #expect(counts.red == 0, "no red (old) pixels may survive an identity replace")
 }
 
 // (b) grow — larger replace grows source + LOD buffers; overflow 0; all selected.
-@Test func replaceGrowsBuffersWithoutOverflow() {
+@Test func replaceGrowsBuffersWithoutOverflow() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let h = ReplaceHarness(device: device)
@@ -138,7 +138,7 @@ private final class ReplaceHarness {
     let small = PointCloudPacker.pack(positions: sp, colors: sc)
     let cloud = PointRasteriserPointCloud(context: h.context, packed: small)
     h.rasteriser.addPointCloud(cloud)
-    _ = h.render()
+    _ = try h.render()
     let smallCap = cloud.lodCapacity
 
     let (lp, lc) = solidGrid(pointsPerAxis: 48, color: red)       // 110_592 pts
@@ -148,14 +148,14 @@ private final class ReplaceHarness {
     #expect(cloud.lodCapacity >= large.pointCount, "lodCapacity must grow to cover new points")
     #expect(cloud.lodCapacity > smallCap, "expected LOD growth")
 
-    guard let img = h.render() else { Issue.record("render failed"); return }
+    guard let img = try h.render() else { Issue.record("render failed"); return }
     #expect(cloud.lodOverflow == 0, "grow replace must never overflow LOD capacity")
     #expect(cloud.lodCount == cloud.totalPoints, "CLOD+frustum disabled → every point selected (\(cloud.lodCount) of \(cloud.totalPoints))")
     #expect(img.dominantCounts().red > 0 && img.dominantCounts().green == 0, "only the new (red) content renders")
 }
 
 // (c) shrink — smaller replace reuses buffers, no stale points from old content.
-@Test func replaceShrinksWithoutStalePoints() {
+@Test func replaceShrinksWithoutStalePoints() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let h = ReplaceHarness(device: device)
@@ -164,7 +164,7 @@ private final class ReplaceHarness {
     let large = PointCloudPacker.pack(positions: lp, colors: lc)
     let cloud = PointRasteriserPointCloud(context: h.context, packed: large)
     h.rasteriser.addPointCloud(cloud)
-    guard let before = h.render() else { Issue.record("render 1 failed"); return }
+    guard let before = try h.render() else { Issue.record("render 1 failed"); return }
     #expect(before.dominantCounts().red > 0)
 
     // A tiny green cluster near the center — a strict spatial + count subset.
@@ -172,7 +172,7 @@ private final class ReplaceHarness {
     cloud.replacePackedPointCloud(PointCloudPacker.pack(positions: sp, colors: sc))
     #expect(cloud.totalPoints < large.pointCount)
 
-    guard let after = h.render() else { Issue.record("render 2 failed"); return }
+    guard let after = try h.render() else { Issue.record("render 2 failed"); return }
     let counts = after.dominantCounts()
     #expect(counts.green > 0, "small cloud must render")
     #expect(counts.red == 0, "no stale red points from the previous larger content")
@@ -222,7 +222,7 @@ private final class ReplaceHarness {
 }
 
 // (e) amortized mid-sweep replace → next completed sweep is the new content only.
-@Test func replaceMidAmortizedSweepPublishesOnlyNewContent() {
+@Test func replaceMidAmortizedSweepPublishesOnlyNewContent() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let h = ReplaceHarness(device: device) { cfg in
@@ -234,14 +234,14 @@ private final class ReplaceHarness {
     h.rasteriser.addPointCloud(cloud)
     // Frame 1 is a forced full sweep (red published); frame 2 begins a partial
     // amortized sweep (double-buffered), left deliberately mid-flight.
-    _ = h.render()
-    _ = h.render()
+    _ = try h.render()
+    _ = try h.render()
 
     // Replace mid-sweep → resets the sweep to a fresh full sweep of the new data.
     let (gp, gc) = solidGrid(pointsPerAxis: 16, color: green)
     cloud.replacePackedPointCloud(PointCloudPacker.pack(positions: gp, colors: gc))
 
-    guard let after = h.render() else { Issue.record("render failed"); return }
+    guard let after = try h.render() else { Issue.record("render failed"); return }
     let counts = after.dominantCounts()
     #expect(counts.green > 0, "new content must be published")
     #expect(counts.red == 0, "a mid-sweep replace must never publish a stale or mixed (old red) front")
@@ -250,7 +250,7 @@ private final class ReplaceHarness {
 // Mode switch — `update()` only pushes the *active* mode's processor uniforms,
 // so a switch after several frames must still leave the newly active path fully
 // configured (screen size, camera, point size) before its first dispatch.
-@Test func switchingRenderModeAfterSeveralFramesStillRenders() {
+@Test func switchingRenderModeAfterSeveralFramesStillRenders() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let h = ReplaceHarness(device: device)
@@ -262,12 +262,12 @@ private final class ReplaceHarness {
     // Several high-quality frames first — the nearest processors are never
     // touched during these.
     var last: RGBAImage?
-    for _ in 0 ..< 3 { last = h.render() }
+    for _ in 0 ..< 3 { last = try h.render() }
     guard let hq = last else { Issue.record("high-quality render failed"); return }
     #expect(hq.coveredPixelCount > 0, "high-quality mode must render the cloud")
 
     h.rasteriser.configuration.renderMode = .nearestPoint
-    guard let nearest = h.render() else { Issue.record("nearest render failed"); return }
+    guard let nearest = try h.render() else { Issue.record("nearest render failed"); return }
     #expect(nearest.dominantCounts().red > 0, "nearest mode must render the cloud right after the switch")
     // A path that never received its point-size / screen-size uniforms would
     // fall back to 1px splats, i.e. a small fraction of the covered area.
@@ -276,13 +276,13 @@ private final class ReplaceHarness {
 
     // …and back again.
     h.rasteriser.configuration.renderMode = .highQualityAverage
-    guard let backToHQ = h.render() else { Issue.record("high-quality re-render failed"); return }
+    guard let backToHQ = try h.render() else { Issue.record("high-quality re-render failed"); return }
     #expect(backToHQ.coveredPixelCount > hq.coveredPixelCount / 2,
             "switching back must restore the high-quality path (\(backToHQ.coveredPixelCount) vs \(hq.coveredPixelCount))")
 }
 
 // GAP 1 — sub-region viewport composite: cloud confined to its half, other half untouched.
-@Test func drawViewportCompositesIntoSubRegionOnly() {
+@Test func drawViewportCompositesIntoSubRegionOnly() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let context = Context(device: device, sampleCount: 1, colorPixelFormat: .bgra8Unorm, depthPixelFormat: .depth32Float)
@@ -311,7 +311,7 @@ private final class ReplaceHarness {
     guard let target = device.makeTexture(descriptor: desc),
           let cb = context.commandQueue.makeCommandBuffer() else { Issue.record("setup failed"); return }
 
-    rasteriser.encode(cb)
+    try rasteriser.encode(cb)
 
     let rpd = MTLRenderPassDescriptor()
     rpd.colorAttachments[0].texture = target
@@ -320,7 +320,7 @@ private final class ReplaceHarness {
     rpd.colorAttachments[0].storeAction = .store
     // Left half of the wider target.
     let leftViewport = MTLViewport(originX: 0, originY: 0, width: Double(targetW) / 2, height: Double(targetH), znear: 0, zfar: 1)
-    rasteriser.draw(renderPassDescriptor: rpd, commandBuffer: cb, viewport: leftViewport)
+    try rasteriser.draw(renderPassDescriptor: rpd, commandBuffer: cb, viewport: leftViewport)
 
     guard let staging = device.makeBuffer(length: targetW * targetH * 4, options: .storageModeShared),
           let blit = cb.makeBlitCommandEncoder() else { Issue.record("staging failed"); return }
@@ -341,4 +341,5 @@ private final class ReplaceHarness {
     #expect(leftCovered > 0, "cloud must composite into the left viewport half")
     #expect(rightCovered == 0, "the right half must be untouched (\(rightCovered) covered)")
 }
+
 #endif

@@ -18,7 +18,7 @@ private func renderTimedFrames(
     width: Int = 256,
     height: Int = 256,
     configure: (PointRasteriser) -> Void = { _ in }
-) -> (rasteriser: PointRasteriser, perFrame: [[PassTimings]])? {
+) throws -> (rasteriser: PointRasteriser, perFrame: [[PassTimings]])? {
     let context = Context(device: device, sampleCount: 1, colorPixelFormat: .rgba8Unorm, depthPixelFormat: .depth32Float)
     let rasteriser = PointRasteriser(context: context)
     rasteriser.setup()
@@ -42,7 +42,7 @@ private func renderTimedFrames(
         camera.lookAt(target: .zero)
         rasteriser.update(renderContext: context, camera: camera, viewport: viewport, index: 0)
         guard let commandBuffer = context.commandQueue.makeCommandBuffer() else { return nil }
-        rasteriser.encode(commandBuffer)
+        try rasteriser.encode(commandBuffer)
         commandBuffer.commit()
         // Metal invokes completion handlers before this returns, so the timings
         // for this command buffer are published by the time we read them.
@@ -52,11 +52,11 @@ private func renderTimedFrames(
     return (rasteriser, perFrame)
 }
 
-@Test func passTimingIsOffByDefaultAndPublishesNothing() {
+@Test func passTimingIsOffByDefaultAndPublishesNothing() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
-    guard let run = renderTimedFrames(device: device, frames: 2) else {
+    guard let run = try renderTimedFrames(device: device, frames: 2) else {
         Issue.record("failed to render"); return
     }
     #expect(run.rasteriser.isPassTimingEnabled == false)
@@ -64,12 +64,12 @@ private func renderTimedFrames(
     #expect(run.perFrame.allSatisfy { $0.isEmpty })
 }
 
-@Test func passTimingReportsEveryHighQualityPassWithPlausibleTimes() {
+@Test func passTimingReportsEveryHighQualityPassWithPlausibleTimes() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     guard device.supportsCounterSampling(.atStageBoundary) else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
-    guard let run = renderTimedFrames(device: device, frames: 4, configure: { $0.isPassTimingEnabled = true }) else {
+    guard let run = try renderTimedFrames(device: device, frames: 4, configure: { $0.isPassTimingEnabled = true }) else {
         Issue.record("failed to render"); return
     }
     #expect(run.rasteriser.isPassTimingEnabled)
@@ -96,12 +96,12 @@ private func renderTimedFrames(
     }
 }
 
-@Test func passTimingCoversHoleFillIterationsAndSumsUnderTheFrame() {
+@Test func passTimingCoversHoleFillIterationsAndSumsUnderTheFrame() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     guard device.supportsCounterSampling(.atStageBoundary) else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
-    guard let run = renderTimedFrames(device: device, frames: 3, configure: { rasteriser in
+    guard let run = try renderTimedFrames(device: device, frames: 3, configure: { rasteriser in
         rasteriser.isPassTimingEnabled = true
         rasteriser.configuration.holeFillIterations = 2
     }) else {
@@ -115,12 +115,12 @@ private func renderTimedFrames(
             "expected one entry per hole-fill iteration, got \(frame.map(\.label))")
 }
 
-@Test func passTimingCoversTheNearestPointFlow() {
+@Test func passTimingCoversTheNearestPointFlow() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     guard device.supportsCounterSampling(.atStageBoundary) else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
-    guard let run = renderTimedFrames(device: device, frames: 3, configure: { rasteriser in
+    guard let run = try renderTimedFrames(device: device, frames: 3, configure: { rasteriser in
         rasteriser.isPassTimingEnabled = true
         rasteriser.configuration.renderMode = .nearestPoint
     }) else {

@@ -37,7 +37,7 @@ private func makeRasteriser(device: MTLDevice, size: Int = 128) -> (PointRasteri
     return (rasteriser, context, camera)
 }
 
-@Test func wrongKernelNameReportsOneDiagnosticNamingTheKernel() {
+@Test func wrongKernelNameReportsOneDiagnosticNamingTheKernel() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
@@ -56,8 +56,8 @@ private func makeRasteriser(device: MTLDevice, size: Int = 128) -> (PointRasteri
         return
     }
     // Asked to encode twice: the processor must report exactly once.
-    processor.encodeIfReady(commandBuffer, isReady: true)
-    processor.encodeIfReady(commandBuffer, isReady: true)
+    try processor.encodeIfReady(commandBuffer, isReady: true)
+    try processor.encodeIfReady(commandBuffer, isReady: true)
 
     #expect(collector.recorded.count == 1, "expected one diagnostic, got \(collector.recorded.map(\.description))")
     guard let diagnostic = collector.recorded.first else { return }
@@ -66,7 +66,7 @@ private func makeRasteriser(device: MTLDevice, size: Int = 128) -> (PointRasteri
     #expect(diagnostic.message.contains("lodClearUpdate"), "message should name the expected kernel: \(diagnostic.message)")
 }
 
-@Test func processorFailuresReachTheRasteriserChannel() {
+@Test func processorFailuresReachTheRasteriserChannel() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
@@ -82,8 +82,8 @@ private func makeRasteriser(device: MTLDevice, size: Int = 128) -> (PointRasteri
         Issue.record("failed to make a command buffer")
         return
     }
-    rasteriser.encode(commandBuffer)
-    rasteriser.encode(commandBuffer)
+    try rasteriser.encode(commandBuffer)
+    try rasteriser.encode(commandBuffer)
     commandBuffer.commit()
     commandBuffer.waitUntilCompleted()
 
@@ -97,7 +97,7 @@ private func makeRasteriser(device: MTLDevice, size: Int = 128) -> (PointRasteri
     #expect(rasteriser.diagnostics.contains { $0.message.contains("lodselectUpdate") })
 }
 
-@Test func mistypedUniformsAreReportedAgainstTheKernelsParameters() {
+@Test func mistypedUniformsAreReportedAgainstTheKernelsParameters() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
@@ -115,8 +115,8 @@ private func makeRasteriser(device: MTLDevice, size: Int = 128) -> (PointRasteri
         Issue.record("failed to make a command queue/buffer")
         return
     }
-    processor.encodeIfReady(commandBuffer, isReady: false)
-    processor.encodeIfReady(commandBuffer, isReady: false)
+    try processor.encodeIfReady(commandBuffer, isReady: false)
+    try processor.encodeIfReady(commandBuffer, isReady: false)
 
     let messages = collector.recorded.map(\.message)
     #expect(collector.recorded.count == 2, "expected two uniform diagnostics, got \(messages)")
@@ -125,7 +125,7 @@ private func makeRasteriser(device: MTLDevice, size: Int = 128) -> (PointRasteri
     #expect(messages.contains { $0.contains("`pixelCount`") && $0.contains("FloatParameter") })
 }
 
-@Test func encodeWithoutUpdateReportsOnce() {
+@Test func encodeWithoutUpdateReportsOnce() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
@@ -137,8 +137,8 @@ private func makeRasteriser(device: MTLDevice, size: Int = 128) -> (PointRasteri
         Issue.record("failed to make a command buffer")
         return
     }
-    rasteriser.encode(commandBuffer)
-    rasteriser.encode(commandBuffer)
+    try rasteriser.encode(commandBuffer)
+    try rasteriser.encode(commandBuffer)
     commandBuffer.commit()
     commandBuffer.waitUntilCompleted()
 
@@ -148,7 +148,7 @@ private func makeRasteriser(device: MTLDevice, size: Int = 128) -> (PointRasteri
     #expect(collector.recorded.filter { $0.message.contains("before update") }.count == 1)
 }
 
-@Test func updateThenRepeatedEncodesReportNothing() {
+@Test func updateThenRepeatedEncodesReportNothing() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
@@ -160,11 +160,11 @@ private func makeRasteriser(device: MTLDevice, size: Int = 128) -> (PointRasteri
         Issue.record("failed to make a command buffer")
         return
     }
-    rasteriser.encode(commandBuffer)
+    try rasteriser.encode(commandBuffer)
     #expect(rasteriser.diagnostics.isEmpty, "first encode after update: \(rasteriser.diagnostics.map(\.description))")
 
     // A second encode on the same update is legitimate (the bench does it).
-    rasteriser.encode(commandBuffer)
+    try rasteriser.encode(commandBuffer)
     commandBuffer.commit()
     commandBuffer.waitUntilCompleted()
     #expect(rasteriser.diagnostics.isEmpty, "second encode after one update: \(rasteriser.diagnostics.map(\.description))")
@@ -189,7 +189,7 @@ private func makeRasteriser(device: MTLDevice, size: Int = 128) -> (PointRasteri
     #expect(rasteriser.diagnostics.first?.description == "[DepthPass] same failure")
 }
 
-@Test func happyPathRenderLeavesNoDiagnostics() {
+@Test func happyPathRenderLeavesNoDiagnostics() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
@@ -204,7 +204,7 @@ private func makeRasteriser(device: MTLDevice, size: Int = 128) -> (PointRasteri
             Issue.record("failed to make a command buffer")
             return
         }
-        rasteriser.encode(commandBuffer)
+        try rasteriser.encode(commandBuffer)
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
     }
@@ -214,7 +214,7 @@ private func makeRasteriser(device: MTLDevice, size: Int = 128) -> (PointRasteri
     #expect(collector.recorded.isEmpty)
 }
 
-@Test func lodCapacityOverflowArrivesAsAWarning() {
+@Test func lodCapacityOverflowArrivesAsAWarning() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
@@ -239,7 +239,7 @@ private func makeRasteriser(device: MTLDevice, size: Int = 128) -> (PointRasteri
             Issue.record("failed to make a command buffer")
             return
         }
-        rasteriser.encode(commandBuffer)
+        try rasteriser.encode(commandBuffer)
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
     }
@@ -353,7 +353,7 @@ private func writeSketchKernel(_ source: String, name: String = "diag", at url: 
     #expect(rasteriser.diagnostics.first?.message.contains(url.path) == true)
 }
 
-@Test func healthySketchPassesAreReadyAndSilent() {
+@Test func healthySketchPassesAreReadyAndSilent() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
@@ -373,7 +373,7 @@ private func writeSketchKernel(_ source: String, name: String = "diag", at url: 
     }
     displacement.encode(commandBuffer: commandBuffer)
     tint.encode(commandBuffer: commandBuffer)
-    rasteriser.encode(commandBuffer)
+    try rasteriser.encode(commandBuffer)
     commandBuffer.commit()
     commandBuffer.waitUntilCompleted()
 
@@ -431,7 +431,7 @@ private func writeSketchKernel(_ source: String, name: String = "diag", at url: 
     #expect(rasteriser.diagnostics.count == 2)
 }
 
-@Test func nearestModeRenderLeavesNoDiagnostics() {
+@Test func nearestModeRenderLeavesNoDiagnostics() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
@@ -444,7 +444,7 @@ private func writeSketchKernel(_ source: String, name: String = "diag", at url: 
         Issue.record("failed to make a command buffer")
         return
     }
-    rasteriser.encode(commandBuffer)
+    try rasteriser.encode(commandBuffer)
     commandBuffer.commit()
     commandBuffer.waitUntilCompleted()
 

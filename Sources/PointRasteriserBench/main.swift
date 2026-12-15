@@ -257,7 +257,9 @@ func step(_ rig: Rig, frame: Int, forceReselect: Bool) -> Double? {
     }
     guard let cb = rig.context.commandQueue.makeCommandBuffer() else { return nil }
     rig.rasteriser.update(renderContext: rig.context, camera: rig.camera, viewport: rig.viewport, index: 0)
-    for _ in 0 ..< encodesPerCB { rig.rasteriser.encode(cb) }
+    for _ in 0 ..< encodesPerCB {
+        do { try rig.rasteriser.encode(cb) } catch { fatalError("rasteriser encode failed: \(error)") }
+    }
     cb.commit()
     // Metal runs the completion handlers before this returns, so the pass
     // timings for *this* command buffer are already published.

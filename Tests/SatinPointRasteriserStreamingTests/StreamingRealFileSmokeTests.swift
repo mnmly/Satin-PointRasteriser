@@ -130,7 +130,7 @@ import simd
     }
     let viewport4 = simd_float4(0, 0, Float(width), Float(height))
     rasteriser.update(renderContext: context, camera: camera, viewport: viewport4, index: 0)
-    rasteriser.encode(commandBuffer)
+    try rasteriser.encode(commandBuffer)
 
     guard let outputTexture = rasteriser.outputTexture,
           let rgbaStaging = device.makeBuffer(length: width * height * 4, options: .storageModeShared),

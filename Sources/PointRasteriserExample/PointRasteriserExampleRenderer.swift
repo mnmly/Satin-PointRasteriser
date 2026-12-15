@@ -228,8 +228,9 @@ final class PointRasteriserExampleRenderer: ViewRenderer, @unchecked Sendable {
         #endif
     }
 
-    override func update() {
-        cameraController?.update()
+    override func update(frame: FrameTime) throws {
+        try super.update(frame: frame)
+        cameraController?.update(frame: frame)
         rasteriser.configuration = appState.makeConfiguration()
         refreshLODTelemetry()
         #if canImport(SwiftPDAL)
@@ -246,13 +247,13 @@ final class PointRasteriserExampleRenderer: ViewRenderer, @unchecked Sendable {
         appState.lodSelectSkipped = rasteriser.lodSelectSkippedLastFrame > 0 && rasteriser.lodSelectRanLastFrame == 0
     }
 
-    override func cleanup() {
+    override func cleanup() throws {
         cameraController?.disable()
         cameraController = nil
-        super.cleanup()
+        try super.cleanup()
     }
 
-    override func draw(renderPassDescriptor: MTLRenderPassDescriptor, commandBuffer: MTLCommandBuffer) {
+    override func draw(renderPassDescriptor: MTLRenderPassDescriptor, commandBuffer: MTLCommandBuffer) throws {
         dofFrameIndex &+= 1
         // Sine-wave demo and DoF passes run first, into the same command
         // buffer, so the rasteriser's depth/color passes see this frame's
@@ -268,7 +269,8 @@ final class PointRasteriserExampleRenderer: ViewRenderer, @unchecked Sendable {
         }
         encodeDof(commandBuffer: commandBuffer)
 
-        renderer.draw(
+        try renderer.draw(
+            frame: frameTime,
             renderPassDescriptor: renderPassDescriptor,
             commandBuffer: commandBuffer,
             scene: scene,
@@ -278,7 +280,7 @@ final class PointRasteriserExampleRenderer: ViewRenderer, @unchecked Sendable {
         // composite below: this is the only window where `rasteriser.outputTexture`
         // holds *this* frame's resolved image and can still be rewritten in place.
         encodePostDof(commandBuffer: commandBuffer)
-        rasteriser.draw(renderPassDescriptor: renderPassDescriptor, commandBuffer: commandBuffer)
+        try rasteriser.draw(renderPassDescriptor: renderPassDescriptor, commandBuffer: commandBuffer)
     }
 
     override func resize(size: (width: Float, height: Float), scaleFactor: Float) {

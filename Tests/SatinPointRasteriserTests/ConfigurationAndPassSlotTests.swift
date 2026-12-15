@@ -221,7 +221,7 @@ private func noopTintKernelURL() -> URL {
 
 /// The slot persists across frames until released — the pre-0.2.0 flag lifetime,
 /// which the DeepSpace-style "encode once, keep drawing" choreography relies on.
-@Test func displacementSlotPersistsAcrossFramesUntilDisabled() {
+@Test func displacementSlotPersistsAcrossFramesUntilDisabled() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
 
@@ -238,14 +238,14 @@ private func noopTintKernelURL() -> URL {
     guard let first = context.commandQueue.makeCommandBuffer() else { Issue.record("no command buffer"); return }
     pass.encode(commandBuffer: first)
     rasteriser.update(renderContext: context, camera: camera, viewport: simd_float4(0, 0, 128, 128), index: 0)
-    rasteriser.encode(first)
+    try rasteriser.encode(first)
     first.commit(); first.waitUntilCompleted()
     #expect(rasteriser.isDisplacementActive)
 
     // A frame with no displacement encode at all: the slot survives.
     guard let second = context.commandQueue.makeCommandBuffer() else { Issue.record("no command buffer"); return }
     rasteriser.update(renderContext: context, camera: camera, viewport: simd_float4(0, 0, 128, 128), index: 0)
-    rasteriser.encode(second)
+    try rasteriser.encode(second)
     second.commit(); second.waitUntilCompleted()
     #expect(rasteriser.isDisplacementActive, "the slot must persist across frames until disable()")
 }
