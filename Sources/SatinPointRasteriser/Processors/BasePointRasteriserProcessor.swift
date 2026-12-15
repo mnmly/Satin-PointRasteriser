@@ -137,11 +137,13 @@ class BasePointRasteriserProcessor: ComputeProcessor {
         into computeEncoder: MTLComputeCommandEncoder,
         isReady: Bool = true,
         configure: (MTLComputeCommandEncoder, MTLComputePipelineState) -> Void = { _, _ in }
-    ) {
+    ) throws {
         reportSetupProblemsIfNeeded()
         guard isReady, let pipeline = updatePipeline else { return }
         computeEncoder.setComputePipelineState(pipeline)
-        bindUniforms(computeEncoder)
+        // Satin snapshots read-only uniforms per bind, and throws
+        // `GPUError.allocationFailed` if it can't copy them.
+        try bindUniforms(computeEncoder)
         bindAllBuffers(computeEncoder)
         bindAllTextures(computeEncoder)
         applyAdditionalBindings(computeEncoder)
@@ -152,18 +154,19 @@ class BasePointRasteriserProcessor: ComputeProcessor {
 
     /// Single-dispatch convenience: makes its own compute encoder, advances the
     /// uniform ring via `update()`, encodes through ``encode(into:isReady:configure:)``,
-    /// and ends the encoder.
-    func encodeIfReady(_ commandBuffer: MTLCommandBuffer, isReady: Bool, configure: (MTLComputeCommandEncoder, MTLComputePipelineState) -> Void = { _, _ in }) {
+    /// and ends the encoder — also when the encode throws, so the command buffer
+    /// is never left with an open encoder.
+    func encodeIfReady(_ commandBuffer: MTLCommandBuffer, isReady: Bool, configure: (MTLComputeCommandEncoder, MTLComputePipelineState) -> Void = { _, _ in }) throws {
         reportSetupProblemsIfNeeded()
         guard isReady, updatePipeline != nil else { return }
         let made = passTimer?.makeComputeEncoder(commandBuffer, label: label)
             ?? commandBuffer.makeComputeCommandEncoder()
         guard let computeEncoder = made else { return }
 
+        defer { computeEncoder.endEncoding() }
         update()
         computeEncoder.label = label
-        encode(into: computeEncoder, isReady: isReady, configure: configure)
-        computeEncoder.endEncoding()
+        try encode(into: computeEncoder, isReady: isReady, configure: configure)
     }
 
     private func bindAllBuffers(_ computeEncoder: MTLComputeCommandEncoder) {

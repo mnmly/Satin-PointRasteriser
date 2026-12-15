@@ -45,8 +45,8 @@ final class ResolveProcessor: BasePointRasteriserProcessor {
         set("edgeAntialias", edgeAntialias ? 1 : 0)
     }
 
-    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
-        encodeIfReady(commandBuffer, isReady: width > 0 && height > 0 && pixelBuffer != nil && outputTexture != nil && depthTexture != nil)
+    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) throws {
+        try encodeIfReady(commandBuffer, isReady: width > 0 && height > 0 && pixelBuffer != nil && outputTexture != nil && depthTexture != nil)
     }
 
 #if os(macOS) || os(iOS) || os(visionOS)

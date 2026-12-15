@@ -68,7 +68,8 @@ extension PointSizing {
 /// Satin-ComputeRasteriser's `ComputeRasteriserConfiguration`).
 ///
 /// Assigning it is pure data: the rasteriser pushes the derived uniforms to its
-/// pass processors from a single point inside
+/// pass processors from a single point, run for each view applied by
+/// ``PointRasteriser/encode(in:)`` or
 /// ``PointRasteriser/update(renderContext:camera:viewport:index:)``, so a change
 /// takes effect on the next frame it is driven. Conforms to `Equatable` so
 /// re-assigning an unchanged configuration — a common per-frame pattern — costs

@@ -44,8 +44,8 @@ final class NearestWinner64Processor: NearestRasterProcessor {
             && winnerBuffer != nil && lodStatsBuffer != nil && indirectArgsBuffer != nil
     }
 
-    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
-        encodeIfReady(commandBuffer, isReady: isEncodeReady)
+    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) throws {
+        try encodeIfReady(commandBuffer, isReady: isEncodeReady)
     }
 }
 
@@ -59,8 +59,8 @@ final class NearestDepthProcessor: NearestRasterProcessor {
             && depthsBuffer != nil && lodStatsBuffer != nil && indirectArgsBuffer != nil
     }
 
-    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
-        encodeIfReady(commandBuffer, isReady: isEncodeReady)
+    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) throws {
+        try encodeIfReady(commandBuffer, isReady: isEncodeReady)
     }
 }
 
@@ -75,8 +75,8 @@ final class NearestIndexProcessor: NearestRasterProcessor {
             && depthsBuffer != nil && indicesBuffer != nil && lodStatsBuffer != nil && indirectArgsBuffer != nil
     }
 
-    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
-        encodeIfReady(commandBuffer, isReady: isEncodeReady)
+    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) throws {
+        try encodeIfReady(commandBuffer, isReady: isEncodeReady)
     }
 }
 
@@ -93,8 +93,8 @@ final class NearestSplitProcessor: BasePointRasteriserProcessor {
         set("pixelCount", pixelCount)
     }
 
-    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
-        encodeIfReady(commandBuffer, isReady: pixelCount > 0 && winnerBuffer != nil && depthsBuffer != nil && indicesBuffer != nil)
+    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) throws {
+        try encodeIfReady(commandBuffer, isReady: pixelCount > 0 && winnerBuffer != nil && depthsBuffer != nil && indicesBuffer != nil)
     }
 
 #if os(macOS) || os(iOS) || os(visionOS)
@@ -146,8 +146,8 @@ final class NearestResolveProcessor: BasePointRasteriserProcessor {
         set("depthTolerance", depthTolerance)
     }
 
-    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
-        encodeIfReady(
+    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) throws {
+        try encodeIfReady(
             commandBuffer,
             isReady: width > 0 && height > 0
                 && depthsBuffer != nil && indicesBuffer != nil && lodColorsBuffer != nil

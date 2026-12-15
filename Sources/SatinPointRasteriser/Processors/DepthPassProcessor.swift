@@ -59,8 +59,8 @@ final class DepthPassProcessor: PointProjectionProcessor {
             && indirectArgsBuffer != nil
     }
 
-    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
-        encodeIfReady(commandBuffer, isReady: isEncodeReady)
+    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) throws {
+        try encodeIfReady(commandBuffer, isReady: isEncodeReady)
     }
 
 #if os(macOS) || os(iOS) || os(visionOS)

@@ -14,8 +14,8 @@ final class ClearProcessor: BasePointRasteriserProcessor {
         set("pixelCount", pixelCount)
     }
 
-    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
-        encodeIfReady(commandBuffer, isReady: pixelCount > 0 && pixelBuffer != nil)
+    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) throws {
+        try encodeIfReady(commandBuffer, isReady: pixelCount > 0 && pixelBuffer != nil)
     }
 
 #if os(macOS) || os(iOS) || os(visionOS)

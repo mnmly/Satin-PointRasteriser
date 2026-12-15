@@ -79,8 +79,8 @@ final class LODSelectProcessor: BasePointRasteriserProcessor {
             && lodSourceIndicesBuffer != nil && lodStatsBuffer != nil
     }
 
-    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
-        encodeIfReady(commandBuffer, isReady: isEncodeReady)
+    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) throws {
+        try encodeIfReady(commandBuffer, isReady: isEncodeReady)
     }
 
     // One threadgroup per batch, PR_THREADS_PER_GROUP threads each. Both

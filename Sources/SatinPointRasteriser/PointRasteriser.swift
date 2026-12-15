@@ -7,9 +7,12 @@ import simd
 /// pipeline: LODSelect (full-sweep compaction) → finalize → clear → depth →
 /// color → resolve → composite.
 ///
-/// An `Object` subclass, so adding it to a Satin scene drives its per-frame
-/// ``update(renderContext:camera:viewport:index:)`` + ``encode(_:)`` during
-/// `RenderEncoder.draw`. Composite the resolved cloud over the scene with
+/// An `Object` subclass, so adding it to a Satin scene drives it each frame:
+/// `RenderEncoder.draw` calls ``encode(in:)``, which takes the camera and
+/// viewport from the submission's views and encodes the compute passes into
+/// its command buffer. Outside a scene, drive it with
+/// ``update(renderContext:camera:viewport:index:)`` + ``encode(_:)``. Composite
+/// the resolved cloud over the scene with
 /// ``draw(renderPassDescriptor:commandBuffer:)`` in a following pass.
 ///
 /// Point clouds are children (``addPointCloud(_:)`` / ``removePointCloud(_:)``);
@@ -164,12 +167,12 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     private var viewport: SIMD4<Float> = .zero
     /// Drawable scale factor as handed to ``resize(size:scaleFactor:)``.
     ///
-    /// Unlike ``viewport`` this is **not** self-healed in
+    /// Unlike ``viewport`` this is **not** self-healed in ``encode(in:)`` /
     /// ``update(renderContext:camera:viewport:index:)``, and can't be: Satin's
     /// `Context` carries no scale factor, `Renderer` never stores the one passed
     /// to its `resize`, and the only durable accessor (`MetalView.contentScaleFactor`)
     /// is a view-layer detail the rasteriser has no handle on. Skipping it is
-    /// nonetheless harmless with Satin 20.0.0-Beta-1: its sole consumer is
+    /// nonetheless harmless: its sole consumer is
     /// `PostProcessEncoder.resize(size:scaleFactor:)`, which forwards only the
     /// size and drops the scale factor — every internal buffer is sized from
     /// `viewport × renderScale` instead. Supersample with ``renderScale``.
@@ -285,7 +288,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     /// `(severity, pass, message)` recorded at most once for the rasteriser's
     /// lifetime, capped at 64 entries (later ones still reach ``onDiagnostic``).
     ///
-    /// **Empty after the first ``encode(_:)`` means everything compiled and every
+    /// **Empty after the first ``encode(in:)`` / ``encode(_:)`` means everything compiled and every
     /// uniform found its kernel parameter.** A kernel-name mismatch, a shader
     /// that failed to compile, or a mistyped uniform name otherwise renders as a
     /// black screen or a dead knob with no other signal, so check this instead of
@@ -293,8 +296,8 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     public private(set) var diagnostics: [PointRasteriserDiagnostic] = []
 
     /// Called once per unique diagnostic, as it is detected — i.e. on whatever
-    /// thread called ``update(renderContext:camera:viewport:index:)`` or
-    /// ``encode(_:)``, typically the render thread. Hop to your own actor before
+    /// thread called ``encode(in:)``, ``update(renderContext:camera:viewport:index:)``
+    /// or ``encode(_:)``, typically the render thread. Hop to your own actor before
     /// touching UI state, and keep the callback cheap.
     public var onDiagnostic: ((PointRasteriserDiagnostic) -> Void)?
 
@@ -374,8 +377,9 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         set { timingRecorder.onTimings = newValue }
     }
 
-    /// Bumped by every ``update(renderContext:camera:viewport:index:)``; `0` means
-    /// the rasteriser has never been driven.
+    /// Bumped by every view applied — each of ``encode(in:)``'s views, or a
+    /// ``update(renderContext:camera:viewport:index:)``; `0` means the
+    /// rasteriser has never been driven.
     private var updateToken: UInt64 = 0
 
     /// `encode` before the *first* `update` means the view/projection matrices are
@@ -385,10 +389,11 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     private func reportMissingUpdateIfNeeded() {
         guard updateToken == 0 else { return }
         reportDiagnostic(.error, pass: label, """
-        encode(_:) was called before update(renderContext:camera:viewport:index:) — \
-        view/projection are identity and the viewport is unset, so nothing will draw. \
-        Call update(...) each frame before encode(...), or add the rasteriser to a \
-        Satin scene so the renderer drives it.
+        encode(_:) was called before update(renderContext:camera:viewport:index:) \
+        (or encode(in:) got a submission with no views) — view/projection are identity \
+        and the viewport is unset, so nothing will draw. Call update(...) each frame \
+        before encode(...), or add the rasteriser to a Satin scene so the renderer \
+        drives it through encode(in:).
         """)
     }
 
@@ -446,8 +451,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         label: "PointRasteriserPostProcessor",
         context: context,
         material: postMaterial,
-        colorLoadAction: .load,
-        depthLoadAction: .load
+        colorLoadAction: .load
     )
 
     private lazy var postDepthMaterial: SourceMaterial = {
@@ -468,8 +472,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         label: "PointRasteriserPostDepthProcessor",
         context: context,
         material: postDepthMaterial,
-        colorLoadAction: .load,
-        depthLoadAction: .load
+        colorLoadAction: .load
     )
 
     /// - Parameter use64BitAtomics: Overrides the Apple9 capability probe for the
@@ -539,7 +542,61 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         }
     }
 
-    public override func update(renderContext: Context, camera: Camera, viewport: simd_float4, index: Int) {
+    /// Satin's per-frame GPU hook: runs when the rasteriser is in a scene drawn
+    /// by a `RenderEncoder` (or any submission given a preparation command
+    /// buffer), after every object's `update()` and before any pass draws.
+    ///
+    /// Applies each of the submission's views in order — the camera state and
+    /// viewport the old per-view `update(renderContext:camera:viewport:index:)`
+    /// hook used to deliver — then encodes the compute pipeline into
+    /// `context.commandBuffer`. As before, with several views (stereo) the last
+    /// one drives the single encode. Motion-blur camera velocity uses each
+    /// view's `previousViewProjectionMatrix`, which Satin tracks per camera.
+    public override func encode(in context: EncodingContext) throws {
+        try super.encode(in: context)
+        lastFrame = context.frame
+        for (index, view) in context.views.enumerated() {
+            applyView(
+                viewMatrix: view.viewMatrix,
+                projectionMatrix: view.projectionMatrix,
+                viewport: view.viewport,
+                previousViewProjection: view.previousViewProjectionMatrix,
+                cameraKey: viewSlotKey(index)
+            )
+        }
+        try encode(context.commandBuffer)
+    }
+
+    /// Drive the rasteriser for one view **outside** a Satin scene — offscreen
+    /// renders, benchmarks, tests. Call it each frame before ``encode(_:)``.
+    ///
+    /// When the rasteriser is in a scene drawn by a `RenderEncoder`, Satin calls
+    /// ``encode(in:)`` instead, which applies the submission's views itself, so
+    /// there's no need to call this. `renderContext` and `index` are unused;
+    /// they keep the signature of the Satin hook this replaced.
+    public func update(renderContext: Context, camera: Camera, viewport: simd_float4, index: Int) {
+        let camKey = ObjectIdentifier(camera)
+        let viewProjection = camera.projectionMatrix * camera.viewMatrix
+        let prevVP = previousViewProjection[camKey] ?? viewProjection
+        applyView(
+            viewMatrix: camera.viewMatrix,
+            projectionMatrix: camera.projectionMatrix,
+            viewport: viewport,
+            previousViewProjection: prevVP,
+            cameraKey: camKey
+        )
+        previousViewProjection[camKey] = viewProjection
+    }
+
+    /// The per-view state both drive paths share: viewport (→ resource resize),
+    /// LODSelect skip key, frame uniforms and each cloud's file transforms.
+    private func applyView(
+        viewMatrix: simd_float4x4,
+        projectionMatrix: simd_float4x4,
+        viewport: simd_float4,
+        previousViewProjection prevVP: simd_float4x4,
+        cameraKey: ObjectIdentifier
+    ) {
         // Before the visibility guard: the rasteriser *was* driven this frame, and
         // an invisible-but-driven rasteriser must not look un-driven to `encode`.
         updateToken &+= 1
@@ -549,29 +606,44 @@ public final class PointRasteriser: Object, @unchecked Sendable {
             resizeResources()
         }
 
-        let viewProjection = camera.projectionMatrix * camera.viewMatrix
+        let viewProjection = projectionMatrix * viewMatrix
         // Rasterisation runs at the supersampled internal resolution.
         let (scaledWidth, scaledHeight) = scaledPixelSize
         let screenSize = SIMD2<UInt32>(UInt32(scaledWidth), UInt32(scaledHeight))
 
         // Stash the selection-affecting camera state so `encode` can build the
         // full-sweep LODSelect skip key (see ``LODSelectKey``).
-        selectionViewMatrix = camera.viewMatrix
-        selectionProjectionMatrix = camera.projectionMatrix
+        selectionViewMatrix = viewMatrix
+        selectionProjectionMatrix = projectionMatrix
         selectionScreenSize = screenSize
 
-        pushFrameUniforms(camera: camera, screenSize: screenSize)
+        pushFrameUniforms(viewMatrix: viewMatrix, projectionMatrix: projectionMatrix, screenSize: screenSize)
 
-        // Previous-frame view-projection for motion-blur velocity, keyed per
-        // camera so stereo stays correct (each eye its own prev state).
-        let camKey = ObjectIdentifier(camera)
-        currentCameraKey = camKey
-        let prevVP = previousViewProjection[camKey] ?? viewProjection
+        // Keyed per camera (manual path) or per view slot (Satin path) so stereo
+        // keeps each eye's prev-displacement / select state apart.
+        currentCameraKey = cameraKey
         for cloud in visiblePointClouds {
             cloud.updateFiles(viewProjection: viewProjection, modelMatrix: cloud.worldMatrix, prevViewProjection: prevVP)
         }
-        previousViewProjection[camKey] = viewProjection
     }
+
+    /// `encode(in:)` sees views, not cameras, so per-view state is keyed by the
+    /// view's index in the submission. One stable sentinel object per index
+    /// gives those keys the same `ObjectIdentifier` type the camera-keyed
+    /// manual path uses (and ``PointRasteriserPointCloud/prevDisplacementBuffers``
+    /// exposes).
+    private final class ViewSlot {}
+    private var viewSlots: [ViewSlot] = []
+    private func viewSlotKey(_ index: Int) -> ObjectIdentifier {
+        while viewSlots.count <= index { viewSlots.append(ViewSlot()) }
+        return ObjectIdentifier(viewSlots[index])
+    }
+
+    /// The frame of the most recent ``encode(in:)``, handed to the composite's
+    /// post-process draw (Satin uses it only for motion history, which a
+    /// full-screen quad under a fixed orthographic camera doesn't have).
+    /// `.zero` when the rasteriser is driven manually.
+    private var lastFrame: FrameTime = .zero
 
     /// ``PointRasteriserConfiguration/pointSizing`` resolved to the four shader
     /// uniforms, with the pixel-valued ones multiplied by ``renderScale``.
@@ -595,8 +667,8 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     }
 
     /// The **single** place configuration-derived uniforms reach the pass
-    /// processors, called once per ``update(renderContext:camera:viewport:index:)``
-    /// and from nowhere else.
+    /// processors, called once per applied view (``encode(in:)`` /
+    /// ``update(renderContext:camera:viewport:index:)``) and from nowhere else.
     ///
     /// Before 0.2.0 this was split between `update()` and a separate
     /// `applyConfiguration()` run from the ``configuration`` setter, and the two
@@ -604,7 +676,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     /// `renderScale > 1` any config change landed a frame of wrong footprints if
     /// anything encoded before the next update. One push point makes that class
     /// of drift unrepresentable.
-    private func pushFrameUniforms(camera: Camera, screenSize: SIMD2<UInt32>) {
+    private func pushFrameUniforms(viewMatrix: simd_float4x4, projectionMatrix: simd_float4x4, screenSize: SIMD2<UInt32>) {
         // Camera-independent uniforms: only a configuration change can alter
         // them, so skip the (string-keyed) re-push on unchanged frames.
         if configurationDirty {
@@ -616,16 +688,16 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         let pointSize = pointSizeUniforms
 
         lodSelectProcessor.screenSize = screenSize
-        lodSelectProcessor.viewMatrix = camera.viewMatrix
-        lodSelectProcessor.projectionMatrix = camera.projectionMatrix
+        lodSelectProcessor.viewMatrix = viewMatrix
+        lodSelectProcessor.projectionMatrix = projectionMatrix
         lodSelectProcessor.enableFrustumCulling = configuration.enableFrustumCulling
         lodSelectProcessor.lodBias = configuration.lodBias
         lodSelectProcessor.enableCLOD = configuration.enableCLOD
         lodSelectProcessor.lodDither = configuration.enableLODDither
 
-        let invProjection = camera.projectionMatrix.inverse
+        let invProjection = projectionMatrix.inverse
         // projectionMatrix[3][3] == 1 for orthographic, 0 for perspective.
-        let isOrthographic = camera.projectionMatrix[3][3] == 1.0
+        let isOrthographic = projectionMatrix[3][3] == 1.0
 
         // Only the active mode's processors are encoded this frame, so only they
         // need their (string-keyed) uniforms re-pushed. A mode switch always goes
@@ -635,8 +707,8 @@ public final class PointRasteriser: Object, @unchecked Sendable {
             // Nearest-mode processors share the projection / point-size uniforms.
             for processor in nearestRasterProcessors {
                 processor.screenSize = screenSize
-                processor.viewMatrix = camera.viewMatrix
-                processor.projectionMatrix = camera.projectionMatrix
+                processor.viewMatrix = viewMatrix
+                processor.projectionMatrix = projectionMatrix
                 processor.pointSizeMode = pointSize.mode
                 processor.minimumPointSize = pointSize.minimum
                 processor.maximumPointSize = pointSize.maximum
@@ -649,16 +721,16 @@ public final class PointRasteriser: Object, @unchecked Sendable {
             nearestResolveProcessor.isOrthographic = isOrthographic
         } else {
             depthProcessor.screenSize = screenSize
-            depthProcessor.viewMatrix = camera.viewMatrix
-            depthProcessor.projectionMatrix = camera.projectionMatrix
+            depthProcessor.viewMatrix = viewMatrix
+            depthProcessor.projectionMatrix = projectionMatrix
             depthProcessor.pointSizeMode = pointSize.mode
             depthProcessor.minimumPointSize = pointSize.minimum
             depthProcessor.maximumPointSize = pointSize.maximum
             depthProcessor.pointSizeScale = pointSize.scale
 
             colorProcessor.screenSize = screenSize
-            colorProcessor.viewMatrix = camera.viewMatrix
-            colorProcessor.projectionMatrix = camera.projectionMatrix
+            colorProcessor.viewMatrix = viewMatrix
+            colorProcessor.projectionMatrix = projectionMatrix
             colorProcessor.pointSizeMode = pointSize.mode
             colorProcessor.minimumPointSize = pointSize.minimum
             colorProcessor.maximumPointSize = pointSize.maximum
@@ -768,7 +840,13 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         colorProcessor.defines = defines
     }
 
-    public override func encode(_ commandBuffer: MTLCommandBuffer) {
+    /// Encode the compute pipeline into `commandBuffer` for the view applied by
+    /// the most recent ``update(renderContext:camera:viewport:index:)``. The
+    /// manual counterpart of ``encode(in:)``, which calls it.
+    ///
+    /// - Throws: Satin's compute uniform-binding failure (`GPUError`); every
+    ///   encoder this opened is ended before the error propagates.
+    public func encode(_ commandBuffer: MTLCommandBuffer) throws {
         // Ahead of the guards below: an un-updated rasteriser fails *at* them
         // (zero viewport, no resources), which is precisely the silent case.
         reportMissingUpdateIfNeeded()
@@ -795,18 +873,18 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         }
 
         // Front end (both modes): reset stats → LODSelect → finalize dispatch args.
-        encodeLODCompaction(commandBuffer, clouds: clouds)
+        try encodeLODCompaction(commandBuffer, clouds: clouds)
 
         // Mode-specific rasterization + reject/resolve into the A textures.
         switch configuration.renderMode {
         case .highQualityAverage:
-            encodeHighQualityAverage(commandBuffer, pixelBuffer: pixelBuffer, clouds: clouds)
+            try encodeHighQualityAverage(commandBuffer, pixelBuffer: pixelBuffer, clouds: clouds)
         case .nearestPoint:
-            encodeNearestPoint(commandBuffer, cloud: clouds.first)
+            try encodeNearestPoint(commandBuffer, cloud: clouds.first)
         }
 
         // Hole fill (both modes); publish the result as the output/depth textures.
-        let (color, depth) = encodeHoleFill(commandBuffer)
+        let (color, depth) = try encodeHoleFill(commandBuffer)
         outputTexture = color
         depthTexture = depth
 
@@ -851,7 +929,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     /// swap happens here (CPU-side, between the finalize and raster encoders) so
     /// the raster reads the freshly finalized back set, ordered by the encoder
     /// boundary. See ``PointRasteriserPointCloud`` for the sweep lifecycle.
-    private func encodeLODCompaction(_ commandBuffer: MTLCommandBuffer, clouds: [PointRasteriserPointCloud]) {
+    private func encodeLODCompaction(_ commandBuffer: MTLCommandBuffer, clouds: [PointRasteriserPointCloud]) throws {
         let budget = configuration.lodPointsPerFrame
         let fullSweep = budget == 0
         if budget > 0 {
@@ -898,24 +976,24 @@ public final class PointRasteriser: Object, @unchecked Sendable {
 
         // LODSelect this frame's batch chunk into the back set.
         if let encoder = timingRecorder.makeComputeEncoder(commandBuffer, label: "\(label).LODSelect", dispatchType: .concurrent) {
+            defer { encoder.endEncoding() }
             lodSelectProcessor.update()
             for (cloud, chunk) in zip(selectClouds, chunks) where chunk.batchCount > 0 {
                 bindLODSelect(cloud, chunk: chunk)
-                lodSelectProcessor.encode(into: encoder, isReady: lodSelectProcessor.isEncodeReady)
+                try lodSelectProcessor.encode(into: encoder, isReady: lodSelectProcessor.isEncodeReady)
             }
-            encoder.endEncoding()
         }
 
         // Finalize (clamp count + dispatch args) only for sweeps completing now.
         if let encoder = timingRecorder.makeComputeEncoder(commandBuffer, label: "\(label).LODFinalize", dispatchType: .concurrent) {
+            defer { encoder.endEncoding() }
             lodFinalizeProcessor.update()
             for (cloud, chunk) in zip(selectClouds, chunks) where chunk.completesSweep {
                 lodFinalizeProcessor.lodStatsBuffer = cloud.backLodStatsBuffer
                 lodFinalizeProcessor.dispatchArgsBuffer = cloud.backLodDispatchArgsBuffer
                 lodFinalizeProcessor.lodCapacity = UInt32(cloud.lodCapacity)
-                lodFinalizeProcessor.encode(into: encoder, isReady: lodFinalizeProcessor.isEncodeReady)
+                try lodFinalizeProcessor.encode(into: encoder, isReady: lodFinalizeProcessor.isEncodeReady)
             }
-            encoder.endEncoding()
         }
 
         // Advance cursors + swap completed sweeps to front. Must happen after the
@@ -933,40 +1011,40 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         }
     }
 
-    private func encodeHighQualityAverage(_ commandBuffer: MTLCommandBuffer, pixelBuffer: MTLBuffer, clouds: [PointRasteriserPointCloud]) {
+    private func encodeHighQualityAverage(_ commandBuffer: MTLCommandBuffer, pixelBuffer: MTLBuffer, clouds: [PointRasteriserPointCloud]) throws {
         clearProcessor.pixelBuffer = pixelBuffer
         clearProcessor.pixelCount = scaledPixelSize.width * scaledPixelSize.height
-        clearProcessor.update(commandBuffer)
+        try clearProcessor.update(commandBuffer)
 
         if let encoder = timingRecorder.makeComputeEncoder(commandBuffer, label: "\(label).Depth", dispatchType: .concurrent) {
+            defer { encoder.endEncoding() }
             depthProcessor.update()
             for cloud in clouds {
                 bindDepth(cloud, pixelBuffer: pixelBuffer)
-                depthProcessor.encode(into: encoder, isReady: depthProcessor.isEncodeReady)
+                try depthProcessor.encode(into: encoder, isReady: depthProcessor.isEncodeReady)
             }
-            encoder.endEncoding()
         }
 
         if let encoder = timingRecorder.makeComputeEncoder(commandBuffer, label: "\(label).Color", dispatchType: .concurrent) {
+            defer { encoder.endEncoding() }
             colorProcessor.update()
             for cloud in clouds {
                 bindColor(cloud, pixelBuffer: pixelBuffer)
-                colorProcessor.encode(into: encoder, isReady: colorProcessor.isEncodeReady)
+                try colorProcessor.encode(into: encoder, isReady: colorProcessor.isEncodeReady)
             }
-            encoder.endEncoding()
         }
 
         resolveProcessor.pixelBuffer = pixelBuffer
         resolveProcessor.outputTexture = resolveColorTexture
         resolveProcessor.depthTexture = resolveDepthTexture
-        resolveProcessor.update(commandBuffer)
+        try resolveProcessor.update(commandBuffer)
     }
 
     /// Nearest-point rasterization (single cloud): the Apple9 64-bit fast path
     /// or the portable two-pass fallback, both converging on the shared uint
     /// depth/index buffers, then the nearest reject+resolve.
-    private func encodeNearestPoint(_ commandBuffer: MTLCommandBuffer, cloud: PointRasteriserPointCloud?) {
-        guard let cloud, encodeNearestWinner(commandBuffer, cloud: cloud),
+    private func encodeNearestPoint(_ commandBuffer: MTLCommandBuffer, cloud: PointRasteriserPointCloud?) throws {
+        guard let cloud, try encodeNearestWinner(commandBuffer, cloud: cloud),
               let depths = nearestDepthBuffer,
               let indices = nearestIndexBuffer
         else { return }
@@ -976,7 +1054,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         nearestResolveProcessor.lodColorsBuffer = cloud.frontLodColorsBuffer
         nearestResolveProcessor.outputTexture = resolveColorTexture
         nearestResolveProcessor.depthTexture = resolveDepthTexture
-        nearestResolveProcessor.update(commandBuffer)
+        try nearestResolveProcessor.update(commandBuffer)
     }
 
     /// Fill `nearestDepthBuffer` + `nearestIndexBuffer` for `cloud` from its front
@@ -984,7 +1062,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     /// (0xffffffff where no point lands). The Apple9 64-bit winner + split, or the
     /// portable two-pass fallback. No resolve — shared by nearest render + pick.
     @discardableResult
-    private func encodeNearestWinner(_ commandBuffer: MTLCommandBuffer, cloud: PointRasteriserPointCloud) -> Bool {
+    private func encodeNearestWinner(_ commandBuffer: MTLCommandBuffer, cloud: PointRasteriserPointCloud) throws -> Bool {
         guard let depths = nearestDepthBuffer,
               let indices = nearestIndexBuffer,
               let lodPositions = cloud.frontLodPositionsBuffer,
@@ -1006,13 +1084,13 @@ public final class PointRasteriser: Object, @unchecked Sendable {
             nearestWinner64Processor.winnerBuffer = winner
             nearestWinner64Processor.lodStatsBuffer = stats
             nearestWinner64Processor.indirectArgsBuffer = args
-            nearestWinner64Processor.update(commandBuffer)
+            try nearestWinner64Processor.update(commandBuffer)
 
             nearestSplitProcessor.pixelCount = pixelCount
             nearestSplitProcessor.winnerBuffer = winner
             nearestSplitProcessor.depthsBuffer = depths
             nearestSplitProcessor.indicesBuffer = indices
-            nearestSplitProcessor.update(commandBuffer)
+            try nearestSplitProcessor.update(commandBuffer)
         } else {
             if let blit = timingRecorder.makeBlitEncoder(commandBuffer, label: "\(label).NearestReset") {
                 blit.fill(buffer: depths, range: 0 ..< depths.length, value: 0)
@@ -1025,7 +1103,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
             nearestDepthProcessor.depthsBuffer = depths
             nearestDepthProcessor.lodStatsBuffer = stats
             nearestDepthProcessor.indirectArgsBuffer = args
-            nearestDepthProcessor.update(commandBuffer)
+            try nearestDepthProcessor.update(commandBuffer)
 
             nearestIndexProcessor.lodPositionsBuffer = lodPositions
             nearestIndexProcessor.filesBuffer = files
@@ -1034,7 +1112,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
             nearestIndexProcessor.indicesBuffer = indices
             nearestIndexProcessor.lodStatsBuffer = stats
             nearestIndexProcessor.indirectArgsBuffer = args
-            nearestIndexProcessor.update(commandBuffer)
+            try nearestIndexProcessor.update(commandBuffer)
         }
         return true
     }
@@ -1061,7 +1139,8 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     ///   - searchRadius: pixel radius of the band searched around the cursor
     ///     (point clouds are sparse; the exact pixel is often empty).
     /// - Returns: the pack-order source index under `ndc`, or `nil` if off-cloud.
-    public func pickPointIndex(atNDC ndc: SIMD2<Float>, in cloud: PointRasteriserPointCloud, camera: Camera, searchRadius: Int = 10) -> UInt32? {
+    /// - Throws: the nearest pass's Satin uniform-binding failure (`GPUError`).
+    public func pickPointIndex(atNDC ndc: SIMD2<Float>, in cloud: PointRasteriserPointCloud, camera: Camera, searchRadius: Int = 10) throws -> UInt32? {
         // The nearest-index buffer is at the supersampled resolution, so map and
         // index in that space (NDC is resolution-independent).
         let (width, height) = scaledPixelSize
@@ -1099,7 +1178,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
 
         guard let commandBuffer = context.commandQueue.makeCommandBuffer() else { return nil }
         commandBuffer.label = "\(label).Pick"
-        guard encodeNearestWinner(commandBuffer, cloud: cloud),
+        guard try encodeNearestWinner(commandBuffer, cloud: cloud),
               let indices = nearestIndexBuffer,
               let staging = context.device.makeBuffer(length: bandLength, options: .storageModeShared),
               let blit = commandBuffer.makeBlitCommandEncoder()
@@ -1133,7 +1212,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     /// Run `holeFillIterations` neighbor-average passes, ping-ponging color and
     /// depth between the A/B textures. Returns the textures holding the final
     /// result (the A textures unchanged when hole fill is disabled).
-    private func encodeHoleFill(_ commandBuffer: MTLCommandBuffer) -> (MTLTexture?, MTLTexture?) {
+    private func encodeHoleFill(_ commandBuffer: MTLCommandBuffer) throws -> (MTLTexture?, MTLTexture?) {
         let iterations = max(0, configuration.holeFillIterations)
         guard iterations > 0,
               let colorA = resolveColorTexture, let colorB = resolveColorTextureB,
@@ -1152,7 +1231,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
             holeFillProcessor.inputDepthTexture = srcDepth
             holeFillProcessor.outputColorTexture = dstColor
             holeFillProcessor.outputDepthTexture = dstDepth
-            holeFillProcessor.update(commandBuffer)
+            try holeFillProcessor.update(commandBuffer)
             swap(&srcColor, &dstColor)
             swap(&srcDepth, &dstDepth)
         }
@@ -1161,17 +1240,23 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     }
 
     /// Composite the resolved cloud over the render pass. Depth-aware when
-    /// ``PointRasteriserConfiguration/writesSceneDepth`` is set and a depth
-    /// texture exists; else an always-on-top overlay.
-    public func draw(renderPassDescriptor: MTLRenderPassDescriptor, commandBuffer: MTLCommandBuffer) {
+    /// ``PointRasteriserConfiguration/writesSceneDepth`` is set, a depth
+    /// texture exists and the pass has a depth attachment; else an
+    /// always-on-top overlay.
+    ///
+    /// Loads the pass's existing colour and depth (see
+    /// ``compositeDescriptor(_:)``). Throws whatever Satin's post-process draw
+    /// throws (`SubmissionError`, GPU allocation failures).
+    public func draw(renderPassDescriptor: MTLRenderPassDescriptor, commandBuffer: MTLCommandBuffer) throws {
         guard let outputTexture else { return }
-        if configuration.writesSceneDepth, let depthTexture {
+        let descriptor = compositeDescriptor(renderPassDescriptor)
+        if usesDepthComposite(descriptor), let depthTexture {
             postDepthMaterial.set(outputTexture, index: FragmentTextureIndex.Custom1)
             postDepthMaterial.set(depthTexture, index: FragmentTextureIndex.Custom2)
-            postDepthProcessor.draw(renderPassDescriptor: renderPassDescriptor, commandBuffer: commandBuffer)
+            try postDepthProcessor.draw(frame: lastFrame, renderPassDescriptor: descriptor, commandBuffer: commandBuffer)
         } else {
             postMaterial.set(outputTexture, index: FragmentTextureIndex.Custom1)
-            postProcessor.draw(renderPassDescriptor: renderPassDescriptor, commandBuffer: commandBuffer)
+            try postProcessor.draw(frame: lastFrame, renderPassDescriptor: descriptor, commandBuffer: commandBuffer)
         }
     }
 
@@ -1185,24 +1270,62 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         renderPassDescriptor: MTLRenderPassDescriptor,
         commandBuffer: MTLCommandBuffer,
         viewport: MTLViewport
-    ) {
+    ) throws {
         guard let outputTexture else { return }
-        if configuration.writesSceneDepth, let depthTexture {
+        let descriptor = compositeDescriptor(renderPassDescriptor)
+        if usesDepthComposite(descriptor), let depthTexture {
             postDepthMaterial.set(outputTexture, index: FragmentTextureIndex.Custom1)
             postDepthMaterial.set(depthTexture, index: FragmentTextureIndex.Custom2)
-            postDepthProcessor.draw(
-                renderPassDescriptor: renderPassDescriptor,
+            try postDepthProcessor.draw(
+                frame: lastFrame,
+                renderPassDescriptor: descriptor,
                 commandBuffer: commandBuffer,
                 viewports: [viewport]
             )
         } else {
             postMaterial.set(outputTexture, index: FragmentTextureIndex.Custom1)
-            postProcessor.draw(
-                renderPassDescriptor: renderPassDescriptor,
+            try postProcessor.draw(
+                frame: lastFrame,
+                renderPassDescriptor: descriptor,
                 commandBuffer: commandBuffer,
                 viewports: [viewport]
             )
         }
+    }
+
+    /// Whether to take the depth-aware composite: asked for by the configuration
+    /// **and** the pass has a depth attachment to test and write against.
+    ///
+    /// Satin 20.0.0-Beta-1's post-process encoder drew through a full
+    /// `RenderEncoder`, which supplied a depth texture of its own when the pass
+    /// had none; the current one draws into the descriptor as given, so a depth
+    /// pipeline in a pass without depth draws nothing. Without a depth
+    /// attachment there is no scene depth to occlude against anyway, so the
+    /// always-on-top overlay is the same picture.
+    private func usesDepthComposite(_ descriptor: MTLRenderPassDescriptor) -> Bool {
+        configuration.writesSceneDepth && descriptor.depthAttachment?.texture != nil
+    }
+
+    /// A copy of the caller's descriptor with the depth/stencil actions the
+    /// composite used under Satin 20.0.0-Beta-1, whose `PostProcessEncoder`
+    /// took `depthLoadAction: .load` (store `.store`; stencil clear /
+    /// don't-care). Satin's post-process encoder now applies only the colour
+    /// actions and otherwise draws with the descriptor's own depth actions —
+    /// typically `.clear` on a view's descriptor, which would wipe the scene
+    /// depth the depth-aware composite tests against. The caller's descriptor
+    /// is left untouched, as before.
+    private func compositeDescriptor(_ renderPassDescriptor: MTLRenderPassDescriptor) -> MTLRenderPassDescriptor {
+        // swiftlint:disable:next force_cast
+        let descriptor = renderPassDescriptor.copy() as! MTLRenderPassDescriptor
+        if let depth = descriptor.depthAttachment, depth.texture != nil {
+            depth.loadAction = .load
+            depth.storeAction = depth.resolveTexture != nil ? .storeAndMultisampleResolve : .store
+        }
+        if let stencil = descriptor.stencilAttachment, stencil.texture != nil {
+            stencil.loadAction = .clear
+            stencil.storeAction = stencil.resolveTexture != nil ? .multisampleResolve : .dontCare
+        }
+        return descriptor
     }
 
     // MARK: - Bindings

@@ -19,8 +19,8 @@ final class HoleFillProcessor: BasePointRasteriserProcessor {
         set("screenSize", simd_int2(Int32(width), Int32(height)))
     }
 
-    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) {
-        encodeIfReady(
+    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) throws {
+        try encodeIfReady(
             commandBuffer,
             isReady: width > 0 && height > 0
                 && inputColorTexture != nil && inputDepthTexture != nil
