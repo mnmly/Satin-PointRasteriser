@@ -342,4 +342,85 @@ private final class ReplaceHarness {
     #expect(rightCovered == 0, "the right half must be untouched (\(rightCovered) covered)")
 }
 
+// The depth-aware composite tests against the scene depth already in the pass
+// and writes the cloud's depth there: it must load the attachment even when
+// the caller's descriptor says `.clear` (as a view's descriptor does), and its
+// depth output must land in it.
+@Test func depthCompositeLoadsSceneDepthAndWritesCloudDepth() throws {
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
+    gpuTestLock.lock(); defer { gpuTestLock.unlock() }
+    let context = Context(device: device, sampleCount: 1, colorPixelFormat: .bgra8Unorm, depthPixelFormat: .depth32Float)
+    let rasteriser = PointRasteriser(context: context)
+    rasteriser.setup()
+    var cfg = PointRasteriserConfiguration()
+    cfg.enableCLOD = false; cfg.enableFrustumCulling = false; cfg.holeFillIterations = 0; cfg.pointSizing = .screenSpace(pixels: 6)
+    cfg.writesSceneDepth = true
+    rasteriser.configuration = cfg
+
+    let w = 128, h = 128
+    rasteriser.resize(size: (Float(w), Float(h)), scaleFactor: 1)
+    let (rp, rc) = solidGrid(pointsPerAxis: 20, color: red)
+    rasteriser.addPointCloud(PointRasteriserPointCloud(context: context, packed: PointCloudPacker.pack(positions: rp, colors: rc)))
+    let camera = PerspectiveCamera(context: context, position: [0, 0, 2.4], near: 0.01, far: 100, fov: 45)
+    camera.aspect = 1
+    camera.lookAt(target: .zero)
+    rasteriser.update(renderContext: context, camera: camera, viewport: simd_float4(0, 0, Float(w), Float(h)), index: 0)
+
+    let colorDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+    colorDesc.usage = [.renderTarget, .shaderRead]
+    colorDesc.storageMode = .private
+    let depthDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .depth32Float, width: w, height: h, mipmapped: false)
+    depthDesc.usage = [.renderTarget, .shaderRead]
+    depthDesc.storageMode = .private
+    guard let color = device.makeTexture(descriptor: colorDesc),
+          let depth = device.makeTexture(descriptor: depthDesc),
+          let cb = context.commandQueue.makeCommandBuffer() else { Issue.record("setup failed"); return }
+
+    // The "scene" pass: reversed-Z far (0) everywhere.
+    let scenePass = MTLRenderPassDescriptor()
+    scenePass.colorAttachments[0].texture = color
+    scenePass.colorAttachments[0].loadAction = .clear
+    scenePass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+    scenePass.colorAttachments[0].storeAction = .store
+    scenePass.depthAttachment.texture = depth
+    scenePass.depthAttachment.loadAction = .clear
+    scenePass.depthAttachment.clearDepth = 0
+    scenePass.depthAttachment.storeAction = .store
+    cb.makeRenderCommandEncoder(descriptor: scenePass)?.endEncoding()
+
+    try rasteriser.encode(cb)
+
+    // Composite with a descriptor that would clear depth to reversed-Z *near*
+    // (1): honoured, `.greaterEqual` would reject every cloud fragment.
+    let rpd = MTLRenderPassDescriptor()
+    rpd.colorAttachments[0].texture = color
+    rpd.colorAttachments[0].storeAction = .store
+    rpd.depthAttachment.texture = depth
+    rpd.depthAttachment.loadAction = .clear
+    rpd.depthAttachment.clearDepth = 1
+    rpd.depthAttachment.storeAction = .dontCare
+    try rasteriser.draw(renderPassDescriptor: rpd, commandBuffer: cb)
+    #expect(rpd.depthAttachment.loadAction == .clear, "the caller's descriptor must be left as it was")
+
+    guard let colorStaging = device.makeBuffer(length: w * h * 4, options: .storageModeShared),
+          let depthStaging = device.makeBuffer(length: w * h * 4, options: .storageModeShared),
+          let blit = cb.makeBlitCommandEncoder() else { Issue.record("staging failed"); return }
+    let size = MTLSize(width: w, height: h, depth: 1)
+    blit.copy(from: color, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(), sourceSize: size,
+              to: colorStaging, destinationOffset: 0, destinationBytesPerRow: w * 4, destinationBytesPerImage: w * h * 4)
+    blit.copy(from: depth, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(), sourceSize: size,
+              to: depthStaging, destinationOffset: 0, destinationBytesPerRow: w * 4, destinationBytesPerImage: w * h * 4)
+    blit.endEncoding()
+    cb.commit(); cb.waitUntilCompleted()
+
+    let px = colorStaging.contents().bindMemory(to: UInt8.self, capacity: w * h * 4)
+    let depths = depthStaging.contents().bindMemory(to: Float.self, capacity: w * h)
+    var covered = 0, coveredWithDepth = 0
+    for i in 0 ..< (w * h) where px[i * 4 + 3] > 0 {
+        covered += 1
+        if depths[i] > 0 { coveredWithDepth += 1 }
+    }
+    #expect(covered > 0, "the cloud must composite over the loaded (far) scene depth")
+    #expect(coveredWithDepth == covered, "every composited pixel must carry the cloud's depth (\(coveredWithDepth)/\(covered))")
+}
 #endif
