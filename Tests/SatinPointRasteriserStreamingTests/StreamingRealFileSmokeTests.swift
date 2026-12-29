@@ -39,7 +39,7 @@ import simd
 
     let cores = max(2, ProcessInfo.processInfo.activeProcessorCount)
     let options = StreamingOptions(
-        maxInFlightLoads: cores * 2,
+        maxInFlightLoads: cores * 16,
         decodeConcurrency: cores,
         driverTickInterval: .milliseconds(16),
         residencyPolicy: .distanceOnly

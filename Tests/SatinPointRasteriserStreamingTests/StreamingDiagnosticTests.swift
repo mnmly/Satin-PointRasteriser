@@ -52,7 +52,7 @@ private struct DiagMetrics {
         let cores = max(2, ProcessInfo.processInfo.activeProcessorCount)
         // Source-native pinning via alwaysResidentDepth (nil = off for the A run).
         let options = StreamingOptions(
-            maxInFlightLoads: cores * 2, decodeConcurrency: cores,
+            maxInFlightLoads: cores * 16, decodeConcurrency: cores,
             driverTickInterval: .milliseconds(16), residencyPolicy: .frustumFirstThenHalo,
             alwaysResidentDepth: pinDepth >= 0 ? pinDepth : nil
         )

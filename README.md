@@ -62,20 +62,15 @@ Non-streaming consumers depending only on `SatinPointRasteriser` pay no C++-inte
 - Xcode with Metal tooling
 - Swift 6 toolchain (strict concurrency)
 
-The package depends on Satin:
-
-```swift
-.package(url: "https://github.com/Fabric-Project/Satin", exact: "20.0.0-Beta-1")
-```
-
-The sources target Satin `main` at `77dbff5ab4c9f8c7f4c49a18b1a05aae7b48ca36` (render
-packets: draws throw and take a `FrameTime`, objects encode through
-`encode(in: EncodingContext)`), which has no release tag yet. Until it does, the root
-package must pin that revision; a root requirement overrides the `exact:` above:
+The package depends on Satin `main`, pinned by revision because the render-packet
+API it targets (draws throw and take a `FrameTime`, objects encode through
+`encode(in: EncodingContext)`) has no release tag yet:
 
 ```swift
 .package(url: "https://github.com/Fabric-Project/Satin", revision: "77dbff5ab4c9f8c7f4c49a18b1a05aae7b48ca36")
 ```
+
+A package that depends on this one must pin the same Satin revision.
 
 ## Quickstart
 

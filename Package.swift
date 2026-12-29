@@ -16,10 +16,11 @@ let package = Package(
         ),
     ],
     dependencies: [
-        .package(url: "https://github.com/Fabric-Project/Satin", exact: "20.0.0-Beta-1"),
+        .package(url: "https://github.com/Fabric-Project/Satin", revision: "77dbff5ab4c9f8c7f4c49a18b1a05aae7b48ca36"),
         // Streaming adapter's residency pre-roll (submit(views:)/isResidencySettled/
-        // residencyBudgetLimited) needs SwiftPDAL 1.26.0+.
-        .package(url: "https://github.com/mnmly/SwiftPDAL", from: "1.26.0"),
+        // residencyBudgetLimited) needs SwiftPDAL 1.26.0+; 1.33.0 cancels loads the
+        // camera has left and makes maxInFlightLoads a cap on nodes queued or decoding.
+        .package(url: "https://github.com/mnmly/SwiftPDAL", from: "1.33.0"),
     ],
     targets: [
         .target(

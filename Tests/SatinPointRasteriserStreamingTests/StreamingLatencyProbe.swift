@@ -26,7 +26,7 @@ import simd
     let context = Context(device: device, sampleCount: 1, colorPixelFormat: .rgba8Unorm, depthPixelFormat: .depth32Float)
     let cores = max(2, ProcessInfo.processInfo.activeProcessorCount)
     let options = StreamingOptions(
-        maxInFlightLoads: cores * 2, decodeConcurrency: cores,
+        maxInFlightLoads: cores * 16, decodeConcurrency: cores,
         driverTickInterval: .milliseconds(16), residencyPolicy: .frustumFirstThenHalo,
         alwaysResidentDepth: 2
     )
@@ -144,7 +144,7 @@ import simd
     print("""
 
     === (C) PER-STAGE LATENCY (camera snap A→B → new detail resident) ===
-    budget: \(budget / (1024*1024)) MB  decodeConcurrency: \(cores)  maxInFlightLoads: \(cores*2)  uploadCap: \(adapter.maxChunkUploadsPerTick)
+    budget: \(budget / (1024*1024)) MB  decodeConcurrency: \(cores)  maxInFlightLoads: \(cores*16)  uploadCap: \(adapter.maxChunkUploadsPerTick)
     t_rescore (camera→wanted recomputed):        \(fmt(tRescore))
     t_first_decode (→ first new chunk decoded):  \(fmt(tFirstDecode))   [rescore + queue + lazperf]
     t_first_resident (→ uploaded to slot pool):  \(fmt(tFirstResident)) [+ adapter tick + slot memcpy]
