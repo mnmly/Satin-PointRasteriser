@@ -240,9 +240,9 @@ private func referenceConfiguration(
 /// Renders `cloud` and returns the output texture as RGBA8, row 0 at the top.
 private func renderRGBA(
     context: Context, cloud: PointRasteriserPointCloud, camera: Camera, size: Int,
-    configuration: PointRasteriserConfiguration
+    configuration: PointRasteriserConfiguration, use64BitAtomics: Bool? = nil
 ) throws -> [UInt8] {
-    let rasteriser = PointRasteriser(context: context)
+    let rasteriser = PointRasteriser(context: context, use64BitAtomics: use64BitAtomics)
     rasteriser.setup()
     rasteriser.configuration = configuration
     rasteriser.addPointCloud(cloud)
@@ -361,7 +361,8 @@ private func cubePoints() -> (positions: [SIMD3<Float>], colors: [SIMD4<Float>])
     return (positions, colors)
 }
 
-@Test func nearestPointFrameMatchesCPUReference() throws {
+@Test(arguments: [CloudKind.wholesale, .pool, .directPool])
+func nearestPointFrameMatchesCPUReference(_ kind: CloudKind) throws {
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let context = try makeContext()
     let camera = obliqueCamera(context)
@@ -378,12 +379,67 @@ private func cubePoints() -> (positions: [SIMD3<Float>], colors: [SIMD4<Float>])
     #expect(covered > 1500, "fixture should cover a good part of the frame, got \(covered) pixels")
     #expect(covered < projected.count, "fixture should have points hidden behind others")
 
-    let rendered = try renderRGBA(
-        context: context, cloud: PointRasteriserPointCloud(context: context, packed: packed), camera: camera, size: frameSize,
-        configuration: referenceConfiguration(mode: .nearestPoint, backgroundColor: background)
+    // Both winner routes: the single 64-bit pass where the device has it, and
+    // the portable depth-then-index pair.
+    for use64BitAtomics in [nil, false] as [Bool?] {
+        let rendered = try renderRGBA(
+            context: context, cloud: try kind.makeCloud(context: context, packed: packed), camera: camera, size: frameSize,
+            configuration: referenceConfiguration(mode: .nearestPoint, backgroundColor: background),
+            use64BitAtomics: use64BitAtomics
+        )
+        let diff = nearestMismatches(rendered: rendered, winners: winners, packed: packed, size: frameSize, background: backgroundBytes)
+        #expect(diff.count == 0, "GPU (64-bit atomics: \(String(describing: use64BitAtomics))) vs reference differs at \(diff.count) pixels: \(diff.sample)")
+    }
+}
+
+/// Picking returns the pack-order index of the point the reference says is in
+/// front at that pixel, whichever way the cloud is drawn.
+@Test(arguments: [CloudKind.wholesale, .pool, .directPool])
+func pickReturnsTheReferenceWinner(_ kind: CloudKind) throws {
+    gpuTestLock.lock(); defer { gpuTestLock.unlock() }
+    let context = try makeContext()
+    let camera = obliqueCamera(context)
+    let points = cubePoints()
+    let packed = try ReferenceFixture.settle(positions: points.positions, colors: points.colors, pointsPerBatch: 512, size: frameSize, camera: camera)
+    let projected = CPUReference.projectedPoints(
+        packed: packed, size: frameSize,
+        viewMatrix: camera.viewMatrix, projectionMatrix: camera.projectionMatrix, modelMatrix: matrix_identity_float4x4
     )
-    let diff = nearestMismatches(rendered: rendered, winners: winners, packed: packed, size: frameSize, background: backgroundBytes)
-    #expect(diff.count == 0, "GPU vs reference differs at \(diff.count) pixels: \(diff.sample)")
+    let winners = CPUReference.nearest(projected, size: frameSize)
+
+    let cloud = try kind.makeCloud(context: context, packed: packed)
+    let rasteriser = PointRasteriser(context: context)
+    rasteriser.setup()
+    rasteriser.configuration = referenceConfiguration(mode: .highQualityAverage, backgroundColor: background)
+    rasteriser.addPointCloud(cloud)
+    rasteriser.resize(size: (Float(frameSize), Float(frameSize)), scaleFactor: 1)
+    let frame = try #require(context.commandQueue.makeCommandBuffer())
+    rasteriser.update(renderContext: context, camera: camera, viewport: simd_float4(0, 0, Float(frameSize), Float(frameSize)), index: 0)
+    try rasteriser.encode(frame)
+    frame.commit()
+    frame.waitUntilCompleted()
+
+    // A pool cloud numbers its points by slot, one batch per slot here.
+    let slotWidth = Int(packed.batches.map(\.numPoints).max() ?? 1)
+    func cloudIndex(ofPacked index: Int) -> UInt32 {
+        guard cloud.isSlotPool, let batch = packed.batches.firstIndex(where: { index >= Int($0.firstPoint) && index < Int($0.firstPoint + $0.numPoints) }) else {
+            return UInt32(index)
+        }
+        return UInt32(batch * slotWidth + index - Int(packed.batches[batch].firstPoint))
+    }
+
+    var checked = 0
+    var wrong: [String] = []
+    for pixel in stride(from: 0, to: frameSize * frameSize, by: 97) {
+        let x = pixel % frameSize, y = pixel / frameSize
+        let ndc = SIMD2<Float>((Float(x) + 0.5) / Float(frameSize) * 2 - 1, 1 - (Float(y) + 0.5) / Float(frameSize) * 2)
+        let picked = try rasteriser.pickPointIndex(atNDC: ndc, in: cloud, camera: camera, searchRadius: 0)
+        let expected = winners[pixel].map(cloudIndex(ofPacked:))
+        checked += expected == nil ? 0 : 1
+        if picked != expected, wrong.count < 5 { wrong.append("(\(x), \(y)): \(String(describing: picked)) vs \(String(describing: expected))") }
+    }
+    #expect(checked > 20, "the sampled pixels should include covered ones, got \(checked)")
+    #expect(wrong.isEmpty, "pick disagrees with the reference: \(wrong.joined(separator: "; "))")
 }
 
 /// Rotated, moved and scaled through the cloud's own transform, so the model

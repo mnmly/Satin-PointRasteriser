@@ -166,6 +166,84 @@ final class DirectColorProcessor: ColorPassProcessor {
     }
 }
 
+/// A nearest-mode raster pass of the direct path. Inherits the projection
+/// uniforms, the files binding and the indirect args from
+/// ``NearestRasterProcessor``; the LOD positions it does not use are replaced
+/// by the visible-batch list, and the source buffers follow the pass's own
+/// target buffers from ``firstSourceIndex`` on (stats, batches, xyzLow, xyzMed,
+/// xyzHigh, levels — the order the kernels declare).
+class DirectNearestRasterProcessor: NearestRasterProcessor {
+    var lodDither: Bool = true { didSet { pushUniforms() } }
+
+    var visibleBatchesBuffer: MTLBuffer? { didSet { set(visibleBatchesBuffer, index: .Custom0) } }
+    var statsBuffer: MTLBuffer?
+    var batchesBuffer: MTLBuffer?
+    var xyzLowBuffer: MTLBuffer?
+    var xyzMedBuffer: MTLBuffer?
+    var xyzHighBuffer: MTLBuffer?
+    var levelsBuffer: MTLBuffer?
+
+    /// See ``DirectDepthProcessor/directBatchCount``.
+    var directBatchCount: Int = 0
+
+    /// Raw buffer index of `stats`; the five source buffers follow it.
+    var firstSourceIndex: Int { ComputeBufferIndex.Custom3.rawValue }
+
+    override func applyAdditionalBindings(_ computeEncoder: MTLComputeCommandEncoder) {
+        super.applyAdditionalBindings(computeEncoder)
+        let buffers = [statsBuffer, batchesBuffer, xyzLowBuffer, xyzMedBuffer, xyzHighBuffer, levelsBuffer]
+        for (offset, buffer) in buffers.enumerated() {
+            computeEncoder.setBuffer(buffer, offset: 0, index: firstSourceIndex + offset)
+        }
+    }
+
+    override func pushUniforms() {
+        super.pushUniforms()
+        set("lodDither", lodDither ? 1 : 0)
+    }
+
+    var hasSourceBuffers: Bool {
+        screenSize.x > 0 && visibleBatchesBuffer != nil && filesBuffer != nil
+            && statsBuffer != nil && batchesBuffer != nil
+            && xyzLowBuffer != nil && xyzMedBuffer != nil && xyzHighBuffer != nil && levelsBuffer != nil
+            && indirectArgsBuffer != nil
+    }
+
+    override func dispatchThreadgroups(computeEncoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, iteration: Int) {
+        dispatchDirect(computeEncoder, batchCount: directBatchCount, indirectArgs: indirectArgsBuffer, offset: 0)
+    }
+}
+
+/// Apple9+ single-pass winner. See `DirectNearestWinner64/Shaders.metal`.
+final class DirectNearestWinner64Processor: DirectNearestRasterProcessor {
+    var winnerBuffer: MTLBuffer? { didSet { set(winnerBuffer, index: .Custom2) } }
+
+    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) throws {
+        try encodeIfReady(commandBuffer, isReady: hasSourceBuffers && winnerBuffer != nil)
+    }
+}
+
+/// Portable fallback, depth half. See `DirectNearestDepth/Shaders.metal`.
+final class DirectNearestDepthProcessor: DirectNearestRasterProcessor {
+    var depthsBuffer: MTLBuffer? { didSet { set(depthsBuffer, index: .Custom2) } }
+
+    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) throws {
+        try encodeIfReady(commandBuffer, isReady: hasSourceBuffers && depthsBuffer != nil)
+    }
+}
+
+/// Portable fallback, index half. See `DirectNearestIndex/Shaders.metal`.
+final class DirectNearestIndexProcessor: DirectNearestRasterProcessor {
+    var depthsBuffer: MTLBuffer? { didSet { set(depthsBuffer, index: .Custom2) } }
+    var indicesBuffer: MTLBuffer? { didSet { set(indicesBuffer, index: .Custom3) } }
+
+    override var firstSourceIndex: Int { ComputeBufferIndex.Custom4.rawValue }
+
+    override func update(_ commandBuffer: MTLCommandBuffer, iterations: Int = 1) throws {
+        try encodeIfReady(commandBuffer, isReady: hasSourceBuffers && depthsBuffer != nil && indicesBuffer != nil)
+    }
+}
+
 /// One threadgroup per visible batch: from the indirect args the finalize pass
 /// wrote, or one per batch slot where indirect dispatch is unavailable.
 private func dispatchDirect(_ computeEncoder: MTLComputeCommandEncoder, batchCount: Int, indirectArgs: MTLBuffer?, offset: Int) {

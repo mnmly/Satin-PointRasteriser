@@ -412,8 +412,12 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     private lazy var directCullProcessor = withDiagnostics(DirectCullProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
     private lazy var directDepthProcessor = withDiagnostics(DirectDepthProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
     private lazy var directColorProcessor = withDiagnostics(DirectColorProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
-    /// Direct clouds already reported as unsupported in nearest mode.
-    private var directCloudsWarnedForNearest: Set<ObjectIdentifier> = []
+    private lazy var directNearestWinner64Processor = withDiagnostics(DirectNearestWinner64Processor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
+    private lazy var directNearestDepthProcessor = withDiagnostics(DirectNearestDepthProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
+    private lazy var directNearestIndexProcessor = withDiagnostics(DirectNearestIndexProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
+    private lazy var directNearestRasterProcessors: [DirectNearestRasterProcessor] = [
+        directNearestWinner64Processor, directNearestDepthProcessor, directNearestIndexProcessor,
+    ]
     private lazy var lodFinalizeProcessor = withDiagnostics(LODDispatchFinalizeProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
     private lazy var clearProcessor = withDiagnostics(ClearProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
     private lazy var depthProcessor = withDiagnostics(DepthPassProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
@@ -732,6 +736,12 @@ public final class PointRasteriser: Object, @unchecked Sendable {
                 processor.maximumPointSize = pointSize.maximum
                 processor.pointSizeScale = pointSize.scale
             }
+            if hasDirectClouds {
+                for processor in directNearestRasterProcessors {
+                    copyProjectionUniforms(from: nearestWinner64Processor, to: processor)
+                    processor.lodDither = configuration.enableLODDither
+                }
+            }
             nearestResolveProcessor.invProjectionMatrix = invProjection
             nearestResolveProcessor.enablePointRejection = configuration.enablePointRejection
             nearestResolveProcessor.rejectionConeThreshold = configuration.rejectionConeThreshold
@@ -911,15 +921,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         let allClouds = visiblePointClouds.filter { $0.batchCount > 0 }
         // Nearest mode is single-cloud (winner index alone can't identify a
         // cloud); it operates on the first visible cloud.
-        let clouds: [PointRasteriserPointCloud]
-        if configuration.renderMode == .nearestPoint {
-            for cloud in allClouds where cloud.rasterisesDirectly && directCloudsWarnedForNearest.insert(ObjectIdentifier(cloud)).inserted {
-                reportDiagnostic(.warning, pass: cloud.label, "nearest-point mode does not draw clouds created with rasterisesDirectly; this cloud is skipped.")
-            }
-            clouds = Array(allClouds.lazy.filter { !$0.rasterisesDirectly }.prefix(1))
-        } else {
-            clouds = allClouds
-        }
+        let clouds = configuration.renderMode == .nearestPoint ? Array(allClouds.prefix(1)) : allClouds
 
         // Warn once per cloud if a completed sweep overflowed its LOD capacity
         // (reads last frame's drained stats — cheap, no GPU stall). The cloud
@@ -1156,7 +1158,8 @@ public final class PointRasteriser: Object, @unchecked Sendable {
 
         nearestResolveProcessor.depthsBuffer = depths
         nearestResolveProcessor.indicesBuffer = indices
-        nearestResolveProcessor.lodColorsBuffer = cloud.frontLodColorsBuffer
+        // A direct cloud's winners are source indices, so its source colours.
+        nearestResolveProcessor.lodColorsBuffer = cloud.rasterisesDirectly ? cloud.colorsBuffer : cloud.frontLodColorsBuffer
         nearestResolveProcessor.outputTexture = resolveColorTexture
         nearestResolveProcessor.depthTexture = resolveDepthTexture
         try nearestResolveProcessor.update(commandBuffer)
@@ -1168,6 +1171,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     /// portable two-pass fallback. No resolve — shared by nearest render + pick.
     @discardableResult
     private func encodeNearestWinner(_ commandBuffer: MTLCommandBuffer, cloud: PointRasteriserPointCloud) throws -> Bool {
+        if cloud.rasterisesDirectly { return try encodeDirectNearestWinner(commandBuffer, cloud: cloud) }
         guard let depths = nearestDepthBuffer,
               let indices = nearestIndexBuffer,
               let lodPositions = cloud.frontLodPositionsBuffer,
@@ -1222,6 +1226,81 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         return true
     }
 
+    /// ``encodeNearestWinner(_:cloud:)`` for a direct cloud: the same two routes,
+    /// over the visible-batch list, with pack-order source indices as winners.
+    private func encodeDirectNearestWinner(_ commandBuffer: MTLCommandBuffer, cloud: PointRasteriserPointCloud) throws -> Bool {
+        guard let depths = nearestDepthBuffer,
+              let indices = nearestIndexBuffer,
+              cloud.directVisibleBatchesBuffer != nil,
+              cloud.directStatsBuffer != nil
+        else { return false }
+        for processor in directNearestRasterProcessors {
+            processor.visibleBatchesBuffer = cloud.directVisibleBatchesBuffer
+            processor.filesBuffer = cloud.filesBuffer
+            processor.filesBufferOffset = cloud.filesBufferOffset
+            processor.statsBuffer = cloud.directStatsBuffer
+            processor.batchesBuffer = cloud.batchesBuffer
+            processor.xyzLowBuffer = cloud.xyzLowBuffer
+            processor.xyzMedBuffer = cloud.xyzMedBuffer
+            processor.xyzHighBuffer = cloud.xyzHighBuffer
+            processor.levelsBuffer = cloud.levelsBuffer
+            processor.indirectArgsBuffer = cloud.directDispatchArgsBuffer
+            processor.directBatchCount = capabilities.useIndirectDispatch ? 0 : cloud.batchCount
+        }
+
+        if capabilities.use64BitAtomics, let winner = nearestWinnerBuffer {
+            if let blit = timingRecorder.makeBlitEncoder(commandBuffer, label: "\(label).NearestReset") {
+                blit.fill(buffer: winner, range: 0 ..< winner.length, value: 0)
+                blit.endEncoding()
+            }
+            directNearestWinner64Processor.winnerBuffer = winner
+            try directNearestWinner64Processor.update(commandBuffer)
+
+            nearestSplitProcessor.pixelCount = scaledPixelSize.width * scaledPixelSize.height
+            nearestSplitProcessor.winnerBuffer = winner
+            nearestSplitProcessor.depthsBuffer = depths
+            nearestSplitProcessor.indicesBuffer = indices
+            try nearestSplitProcessor.update(commandBuffer)
+        } else {
+            if let blit = timingRecorder.makeBlitEncoder(commandBuffer, label: "\(label).NearestReset") {
+                blit.fill(buffer: depths, range: 0 ..< depths.length, value: 0)
+                blit.fill(buffer: indices, range: 0 ..< indices.length, value: 0xff)
+                blit.endEncoding()
+            }
+            directNearestDepthProcessor.depthsBuffer = depths
+            try directNearestDepthProcessor.update(commandBuffer)
+            directNearestIndexProcessor.depthsBuffer = depths
+            directNearestIndexProcessor.indicesBuffer = indices
+            try directNearestIndexProcessor.update(commandBuffer)
+        }
+        return true
+    }
+
+    /// Cull a direct cloud for the view currently pushed to
+    /// ``directCullProcessor``, on encoders of its own. The frame path folds
+    /// this into the LOD encoders; a pick has no frame around it.
+    private func encodeDirectCull(_ commandBuffer: MTLCommandBuffer, cloud: PointRasteriserPointCloud) throws {
+        guard let stats = cloud.directStatsBuffer else { return }
+        cloud.willBeRead(by: commandBuffer)
+        if let blit = commandBuffer.makeBlitCommandEncoder() {
+            blit.fill(buffer: stats, range: 0 ..< stats.length, value: 0)
+            blit.endEncoding()
+        }
+        directCullProcessor.batchCount = cloud.batchCount
+        directCullProcessor.batchesBuffer = cloud.batchesBuffer
+        directCullProcessor.filesBuffer = cloud.filesBuffer
+        directCullProcessor.filesBufferOffset = cloud.filesBufferOffset
+        directCullProcessor.visibleBatchesBuffer = cloud.directVisibleBatchesBuffer
+        directCullProcessor.statsBuffer = stats
+        try directCullProcessor.update(commandBuffer)
+
+        lodFinalizeProcessor.lodStatsBuffer = stats
+        lodFinalizeProcessor.dispatchArgsBuffer = cloud.directDispatchArgsBuffer
+        lodFinalizeProcessor.lodCapacity = UInt32(cloud.batchCount)
+        lodFinalizeProcessor.itemsPerGroup = 1
+        try lodFinalizeProcessor.update(commandBuffer)
+    }
+
     // MARK: - Picking
 
     /// Pick the front-most point of `cloud` under a viewport location, returning
@@ -1249,8 +1328,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         // The nearest-index buffer is at the supersampled resolution, so map and
         // index in that space (NDC is resolution-independent).
         let (width, height) = scaledPixelSize
-        guard width > 0, height > 0, nearestIndexBuffer != nil, cloud.frontLodPositionsBuffer != nil,
-              !cloud.rasterisesDirectly else { return nil }
+        guard width > 0, height > 0, nearestIndexBuffer != nil, cloud.frontLodPositionsBuffer != nil else { return nil }
         let s = max(1.0, renderScale)
 
         // NDC (y-up) → buffer pixel (the winner pass flips Y).
@@ -1273,6 +1351,18 @@ public final class PointRasteriser: Object, @unchecked Sendable {
             processor.pointSizeScale = pointSize.scale
         }
         cloud.updateFiles(viewProjection: camera.projectionMatrix * camera.viewMatrix, modelMatrix: cloud.worldMatrix)
+        if cloud.rasterisesDirectly {
+            for processor in directNearestRasterProcessors {
+                copyProjectionUniforms(from: nearestWinner64Processor, to: processor)
+                processor.lodDither = configuration.enableLODDither
+            }
+            directCullProcessor.screenSize = screenSize
+            directCullProcessor.viewMatrix = camera.viewMatrix
+            directCullProcessor.projectionMatrix = camera.projectionMatrix
+            directCullProcessor.enableFrustumCulling = configuration.enableFrustumCulling
+            directCullProcessor.lodBias = configuration.lodBias
+            directCullProcessor.enableCLOD = configuration.enableCLOD
+        }
 
         let stride = MemoryLayout<UInt32>.stride
         // Search radius is a screen-pixel budget; widen it into the supersampled
@@ -1284,6 +1374,9 @@ public final class PointRasteriser: Object, @unchecked Sendable {
 
         guard let commandBuffer = context.commandQueue.makeCommandBuffer() else { return nil }
         commandBuffer.label = "\(label).Pick"
+        // A direct cloud is culled for the pick camera here; an LOD-set cloud
+        // is picked from the selection of its last rendered frame.
+        if cloud.rasterisesDirectly { try encodeDirectCull(commandBuffer, cloud: cloud) }
         guard try encodeNearestWinner(commandBuffer, cloud: cloud),
               let indices = nearestIndexBuffer,
               let staging = context.device.makeBuffer(length: bandLength, options: .storageModeShared),
@@ -1312,7 +1405,8 @@ public final class PointRasteriser: Object, @unchecked Sendable {
             }
         }
         guard let lodIndex = bestLodIndex else { return nil }
-        return cloud.frontLODSourceIndex(at: Int(lodIndex))
+        // A direct cloud's winner already is the pack-order source index.
+        return cloud.rasterisesDirectly ? lodIndex : cloud.frontLODSourceIndex(at: Int(lodIndex))
     }
 
     /// Run `holeFillIterations` neighbor-average passes, ping-ponging color and

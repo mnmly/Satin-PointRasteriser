@@ -109,8 +109,7 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     /// LOD set, so ``lodCapacity`` is 1 and
     /// `PointRasteriserConfiguration.lodPointsPerFrame` does not apply to it.
     ///
-    /// Slot-pool clouds only; chosen at init. `.nearestPoint` rendering and
-    /// `PointRasteriser.pickPointIndex` do not support direct clouds yet.
+    /// Slot-pool clouds only; chosen at init.
     public let rasterisesDirectly: Bool
 
     /// Direct path: batches that survived this frame's cull.
