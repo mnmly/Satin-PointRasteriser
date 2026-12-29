@@ -25,6 +25,7 @@ import Testing
 //                           (default 0 = full sweep)
 //   PR_BENCH_POINT_PX       screen-space point diameter in pixels (default 5)
 //   PR_BENCH_PASSES         set to print per-pass GPU time for each pose
+//   PR_BENCH_DIRECT         set to draw the cloud directly (no LOD set)
 //
 // For each scripted camera pose the bench streams until the source reports the
 // view settled and residency has stopped moving (or the timeout hits), then
@@ -103,7 +104,10 @@ private func milliseconds(_ duration: Duration) -> Double {
     if env["PR_BENCH_DECODE_QOS"] != "utility" { source.setDecodeWorkerPriority(.userInitiated) }
     source.setBudget(budgetBytes)
 
-    let cloud = StreamingAdapter.makeCloud(context: context, source: source.info, budgetBytes: budgetBytes, label: "Bench")
+    let cloud = StreamingAdapter.makeCloud(
+        context: context, source: source.info, budgetBytes: budgetBytes,
+        rasterisesDirectly: env["PR_BENCH_DIRECT"] != nil, label: "Bench"
+    )
     let adapter = StreamingAdapter(source: source, cloud: cloud)
     adapter.coarsePinnedDepth = 2
     if let megabytes = env["PR_BENCH_UPLOAD_MB"].flatMap(Int.init) { adapter.maxUploadBytesPerTick = megabytes * 1024 * 1024 }
@@ -270,7 +274,7 @@ private func milliseconds(_ duration: Duration) -> Double {
 
     let info = source.info
     print("=== Large-cloud render bench (PointRasteriser) ===")
-    print("file: \(url.lastPathComponent)  totalPoints=\(info.totalPoints)  maxDepth=\(info.maxDepth)  pool=\(cloud.batchCount) slots x \(info.pointsPerBatch) pts  lodCapacity=\(cloud.lodCapacity)")
+    print("file: \(url.lastPathComponent)  totalPoints=\(info.totalPoints)  maxDepth=\(info.maxDepth)  pool=\(cloud.batchCount) slots x \(info.pointsPerBatch) pts  lodCapacity=\(cloud.lodCapacity)  direct=\(cloud.rasterisesDirectly)")
     print("viewport: \(width)x\(height)  budget=\(budgetBytes / 1024 / 1024) MB  open=\(String(format: "%.0f", openMS)) ms  upload/tick=\(adapter.maxUploadBytesPerTick / 1024) KiB, \(adapter.maxChunkUploadsPerTick) chunks  lodPointsPerFrame=\(rasteriser.configuration.lodPointsPerFrame)")
     print("decoded total: chunks=\(stats.decodedChunks) points=\(stats.decodedPoints)  uploaded=\(telemetry.totalChunksUploaded) evicted=\(telemetry.totalChunksEvicted) droppedPending=\(telemetry.totalPendingDroppedByEviction)")
     print("pose       settle(s) fill(s) ok lim  chunks    resident   slots    lodCount starved pump-max pump-mean gpu-static gpu-select cpu-enc")

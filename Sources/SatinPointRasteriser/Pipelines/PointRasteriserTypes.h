@@ -52,6 +52,17 @@ typedef struct {
     uint count;
 } RasterPixel;
 
+// One batch that survived the direct path's cull, with everything the direct
+// depth/colour passes need to draw it without repeating the cull's work.
+typedef struct {
+    uint batchIndex;
+    // Leading points of the batch that can pass the CLOD keep-test.
+    uint activePoints;
+    // Decode precision: 0 = 30 bits, 1 = 20, 2 and above = 10.
+    int level;
+    float lodThreshold;
+} VisibleBatch;
+
 typedef struct {
     uint threadgroupsX;
     uint threadgroupsY;

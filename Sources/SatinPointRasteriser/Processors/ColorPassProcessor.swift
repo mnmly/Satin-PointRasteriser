@@ -4,7 +4,7 @@ import simd
 
 /// Color pass over the compacted LOD point cloud (one thread per LOD point,
 /// indirect dispatch). See `ColorPass/Shaders.metal`.
-final class ColorPassProcessor: PointProjectionProcessor {
+class ColorPassProcessor: PointProjectionProcessor {
     var depthTolerance: Float = 0.01 { didSet { pushUniforms() } }
     var colorizeChunks: Bool = false { didSet { pushUniforms() } }
     var colorizeOverdraw: Bool = false { didSet { pushUniforms() } }

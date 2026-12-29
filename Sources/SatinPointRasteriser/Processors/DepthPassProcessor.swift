@@ -4,7 +4,7 @@ import simd
 
 /// Depth pass over the compacted LOD point cloud (one thread per LOD point,
 /// indirect dispatch). See `DepthPass/Shaders.metal`.
-final class DepthPassProcessor: PointProjectionProcessor {
+class DepthPassProcessor: PointProjectionProcessor {
     var applyDisplacement: Bool = false { didSet { pushUniforms() } }
     var applyTint: Bool = false { didSet { pushUniforms() } }
     var tintAlphaIsCoverage: Bool = false { didSet { pushUniforms() } }

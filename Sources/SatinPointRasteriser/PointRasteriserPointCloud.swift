@@ -98,6 +98,30 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     /// Whether this cloud is a mutable slot pool (vs. a wholesale upload).
     public let isSlotPool: Bool
 
+    /// Whether the rasteriser draws this cloud straight from its source buffers
+    /// instead of first compacting the surviving points into an LOD set.
+    ///
+    /// The LOD set pays for itself when level-of-detail thinning removes most
+    /// points. A streamed cloud is the opposite case: the source has already
+    /// chosen what to load, nearly every resident point is drawn, and the copy
+    /// only costs — a second set of buffers the size of the pool, and a full
+    /// re-select on every frame the camera moves. A direct cloud allocates no
+    /// LOD set, so ``lodCapacity`` is 1 and
+    /// `PointRasteriserConfiguration.lodPointsPerFrame` does not apply to it.
+    ///
+    /// Slot-pool clouds only; chosen at init. `.nearestPoint` rendering and
+    /// `PointRasteriser.pickPointIndex` do not support direct clouds yet.
+    public let rasterisesDirectly: Bool
+
+    /// Direct path: batches that survived this frame's cull.
+    private(set) var directVisibleBatchesBuffer: MTLBuffer?
+    /// Direct path: `[0]` visible-batch cursor, `[2]` the published count,
+    /// `[3]` points the raster passes iterate.
+    private(set) var directStatsBuffer: MTLBuffer?
+    /// Direct path: threadgroup count for the raster passes' indirect dispatch.
+    private(set) var directDispatchArgsBuffer: MTLBuffer?
+    static let directStatsCount = 4
+
     /// Allocated source-buffer capacity (points / batch slots). May exceed the
     /// logical ``totalPoints`` / ``batchCount`` after a shrinking wholesale
     /// replace — buffers grow but never shrink, so identity survives churn.
@@ -274,6 +298,7 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
         label: String = "PointRasteriserPointCloud"
     ) {
         self.isSlotPool = false
+        self.rasterisesDirectly = false
         self.totalPoints = packed.pointCount
         self.batchCount = packed.batchCount
         self.sourcePointCapacity = packed.pointCount
@@ -314,6 +339,7 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
         precondition(count > 0 && pointsPerBatch > 0, "count and pointsPerBatch must be positive")
         precondition(pointsPerBatch <= 65535, "pointsPerBatch must fit the uint16 LOD prefix counts")
         self.isSlotPool = false
+        self.rasterisesDirectly = false
         self.totalPoints = count
         self.pointsPerBatch = pointsPerBatch
         let batches = max(1, (count + pointsPerBatch - 1) / pointsPerBatch)
@@ -529,22 +555,29 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     ///   full point capacity (`slotCapacity × pointsPerBatch`) so overflow is
     ///   impossible when every slot is resident. Pass a smaller value only as a
     ///   deliberate memory saver (see the wholesale init for the memory math).
+    ///   Ignored for a direct cloud, which has no LOD set.
+    /// - Parameter rasterisesDirectly: draw from the source buffers without an
+    ///   LOD set; see ``rasterisesDirectly``.
     public init(
         context: Context,
         slotCapacity: Int,
         pointsPerBatch: Int,
         files: [RasterFile]? = nil,
         lodCapacity: Int? = nil,
+        rasterisesDirectly: Bool = false,
         label: String = "PointRasteriserPointCloud"
     ) {
         precondition(slotCapacity > 0 && pointsPerBatch > 0, "slotCapacity and pointsPerBatch must be positive")
         self.isSlotPool = true
+        self.rasterisesDirectly = rasterisesDirectly
         self.batchCount = slotCapacity
         self.pointsPerBatch = pointsPerBatch
         self.totalPoints = slotCapacity * pointsPerBatch
         self.sourcePointCapacity = slotCapacity * pointsPerBatch
         self.sourceBatchCapacity = slotCapacity
-        self.lodCapacity = max(1, min(slotCapacity * pointsPerBatch, lodCapacity ?? (slotCapacity * pointsPerBatch)))
+        self.lodCapacity = rasterisesDirectly
+            ? 1
+            : max(1, min(slotCapacity * pointsPerBatch, lodCapacity ?? (slotCapacity * pointsPerBatch)))
         // Seed each slot's firstPoint to its fixed pack offset (slot × pointsPerBatch)
         // so the batch table is sorted ascending regardless of residency. The
         // sketch-kernel binary search (scr_resolve*Thread) relies on this ordering;
@@ -562,7 +595,20 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
         markAllSlotsDirty()
         flushBatchMirror()
         lodSetA = makeLODSet(tag: "A")
+        if rasterisesDirectly { allocateDirectBuffers() }
         rebuildFilesBuffer()
+    }
+
+    private func allocateDirectBuffers() {
+        let device = context.device
+        directVisibleBatchesBuffer = device.makeBuffer(length: batchCount * MemoryLayout<VisibleBatch>.stride, options: .storageModePrivate)
+        directVisibleBatchesBuffer?.label = "\(label).VisibleBatches"
+        directStatsBuffer = device.makeBuffer(length: Self.directStatsCount * MemoryLayout<UInt32>.stride, options: .storageModeShared)
+        directStatsBuffer?.label = "\(label).DirectStats"
+        directStatsBuffer?.contents().initializeMemory(as: UInt32.self, repeating: 0, count: Self.directStatsCount)
+        directDispatchArgsBuffer = device.makeBuffer(length: MemoryLayout<CRDispatchArgs>.stride, options: .storageModeShared)
+        directDispatchArgsBuffer?.label = "\(label).DirectDispatchArgs"
+        directDispatchArgsBuffer?.contents().initializeMemory(as: UInt32.self, repeating: 0, count: 3)
     }
 
     public required init(from decoder: any Decoder) throws {
@@ -813,7 +859,12 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     /// — the clamped count the raster passes draw (`min(survivors, lodCapacity)`).
     /// When ``lodOverflowed`` this equals ``lodCapacity``.
     public var lodCount: Int {
-        Int(front.stats.contents().load(fromByteOffset: 2 * MemoryLayout<UInt32>.stride, as: UInt32.self))
+        if let directStatsBuffer {
+            // Points the direct passes iterated last frame — an upper bound on
+            // what was drawn, since the dither test runs per point after it.
+            return Int(directStatsBuffer.contents().load(fromByteOffset: 3 * MemoryLayout<UInt32>.stride, as: UInt32.self))
+        }
+        return Int(front.stats.contents().load(fromByteOffset: 2 * MemoryLayout<UInt32>.stride, as: UInt32.self))
     }
 
     /// Points the front sweep dropped for want of LOD capacity (0 when the whole
@@ -852,6 +903,7 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     /// forever after (both amortized and full-sweep modes), so a zero cursor means
     /// "idle/complete" (1) once there is front data and "no data yet" (0) before.
     public var lodSweepProgress: Float {
+        if rasterisesDirectly { return 1 }
         guard batchCount > 0, sweepCursor > 0 else { return hasFrontData ? 1 : 0 }
         return Float(sweepCursor) / Float(batchCount)
     }

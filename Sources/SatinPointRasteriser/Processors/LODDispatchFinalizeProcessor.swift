@@ -11,9 +11,16 @@ final class LODDispatchFinalizeProcessor: BasePointRasteriserProcessor {
     /// Per-cloud LOD capacity, bound via `setBytes` at Custom2.
     var lodCapacity: UInt32 = 0
 
+    /// Items one threadgroup of the following passes consumes, bound via
+    /// `setBytes` at Custom3: a full group of LOD points, or 1 visible batch on
+    /// the direct path.
+    var itemsPerGroup = UInt32(pointRasteriserThreadsPerGroup)
+
     override func applyAdditionalBindings(_ computeEncoder: MTLComputeCommandEncoder) {
         var capacity = lodCapacity
         computeEncoder.setBytes(&capacity, length: MemoryLayout<UInt32>.stride, index: ComputeBufferIndex.Custom2.rawValue)
+        var items = max(itemsPerGroup, 1)
+        computeEncoder.setBytes(&items, length: MemoryLayout<UInt32>.stride, index: ComputeBufferIndex.Custom3.rawValue)
     }
 
     var isEncodeReady: Bool {

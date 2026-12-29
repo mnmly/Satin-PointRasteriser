@@ -273,6 +273,22 @@ private func renderRGBA(
     return Array(UnsafeBufferPointer(start: staging.contents().bindMemory(to: UInt8.self, capacity: bytesPerRow * size), count: bytesPerRow * size))
 }
 
+/// A slot-pool cloud holding `packed`, one batch per slot, as a streaming
+/// source would fill it.
+private func poolCloud(context: Context, packed: PackedPointCloud, direct: Bool) throws -> PointRasteriserPointCloud {
+    func data<T>(_ array: [T]) -> Data { array.withUnsafeBytes { Data($0) } }
+    let cloud = PointRasteriserPointCloud(
+        context: context, slotCapacity: packed.batchCount + 3,
+        pointsPerBatch: Int(packed.batches.map(\.numPoints).max() ?? 1),
+        files: packed.files, rasterisesDirectly: direct
+    )
+    try cloud.addBatches(
+        positionsXYZLow: data(packed.xyzLow), positionsXYZMed: data(packed.xyzMed), positionsXYZHigh: data(packed.xyzHigh),
+        colors: data(packed.colors), levels: Data(packed.levels), batches: packed.batches
+    )
+    return cloud
+}
+
 private func colorBytes(_ color: UInt32) -> [UInt8] {
     [UInt8(color & 0xff), UInt8((color >> 8) & 0xff), UInt8((color >> 16) & 0xff), 255]
 }
@@ -295,6 +311,27 @@ private func nearestMismatches(
 }
 
 // MARK: - Whole frames
+
+/// How the points reach the rasteriser. The image must not depend on it.
+enum CloudKind: Sendable, CustomTestStringConvertible {
+    case wholesale, pool, directPool
+
+    var testDescription: String {
+        switch self {
+        case .wholesale: "wholesale cloud"
+        case .pool: "slot pool, LOD set"
+        case .directPool: "slot pool, direct"
+        }
+    }
+
+    fileprivate func makeCloud(context: Context, packed: PackedPointCloud) throws -> PointRasteriserPointCloud {
+        switch self {
+        case .wholesale: PointRasteriserPointCloud(context: context, packed: packed)
+        case .pool: try poolCloud(context: context, packed: packed, direct: false)
+        case .directPool: try poolCloud(context: context, packed: packed, direct: true)
+        }
+    }
+}
 
 private let frameSize = 128
 private let background = SIMD4<Float>(0.2, 0.4, 0.6, 1)
@@ -351,7 +388,8 @@ private func cubePoints() -> (positions: [SIMD3<Float>], colors: [SIMD4<Float>])
 
 /// Rotated, moved and scaled through the cloud's own transform, so the model
 /// matrix is part of what is checked.
-@Test func highQualityAverageFrameMatchesCPUReference() throws {
+@Test(arguments: [CloudKind.wholesale, .pool, .directPool])
+func highQualityAverageFrameMatchesCPUReference(_ kind: CloudKind) throws {
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }
     let context = try makeContext()
     let camera = obliqueCamera(context)
@@ -379,7 +417,7 @@ private func cubePoints() -> (positions: [SIMD3<Float>], colors: [SIMD4<Float>])
     #expect(reference.counts.filter { $0 > 1 }.count > 200, "fixture should average several points in many pixels")
     #expect(reference.counts.reduce(0, +) < projected.count, "fixture should have points rejected by the depth tolerance")
 
-    let cloud = PointRasteriserPointCloud(context: context, packed: packed)
+    let cloud = try kind.makeCloud(context: context, packed: packed)
     cloud.position = position
     cloud.orientation = orientation
     cloud.scale = scale
@@ -519,4 +557,50 @@ func decodeMatchesSourceAndCPUReference(_ testCase: PrecisionCase) throws {
     )
     let diff = nearestMismatches(rendered: rendered, winners: winners, packed: packed, size: frameSize, background: backgroundBytes)
     #expect(diff.count == 0, "GPU vs reference differs at \(diff.count) pixels: \(diff.sample)")
+
+    // The direct path decodes in its own kernels. With a depth tolerance of
+    // zero the average of a pixel is its front-most point, so the same
+    // reference checks it.
+    let direct = try renderRGBA(
+        context: context, cloud: try poolCloud(context: context, packed: packed, direct: true), camera: camera, size: frameSize,
+        configuration: referenceConfiguration(mode: .highQualityAverage, depthTolerance: 0, backgroundColor: background)
+    )
+    let directDiff = nearestMismatches(rendered: direct, winners: winners, packed: packed, size: frameSize, background: backgroundBytes)
+    #expect(directDiff.count == 0, "direct path vs reference differs at \(directDiff.count) pixels: \(directDiff.sample)")
+}
+
+// MARK: - Direct path against the LOD-set path
+
+/// With thinning, dither, culling and multi-pixel splats on, the CPU model no
+/// longer applies — but the two routes run the same keep-test on the same
+/// points, so their frames must be identical.
+@Test func directPathMatchesLODSetPathWithShippingDefaults() throws {
+    gpuTestLock.lock(); defer { gpuTestLock.unlock() }
+    let context = try makeContext()
+    let points = cubePoints()
+    let packed = PointCloudPacker.pack(positions: points.positions, colors: points.colors, pointsPerBatch: 512)
+
+    for position in [SIMD3<Float>(0.5, 0.4, 2.4), SIMD3<Float>(0.2, 0.1, 0.9), SIMD3<Float>(3, 2, 14)] {
+        let camera = PerspectiveCamera(context: context, position: position, near: 0.05, far: 100, fov: 45)
+        camera.aspect = 1
+        camera.lookAt(target: [0.2, 0, 0])
+        var configuration = PointRasteriserConfiguration()
+        configuration.backgroundColor = background
+        let viaLODSet = try renderRGBA(
+            context: context, cloud: try poolCloud(context: context, packed: packed, direct: false),
+            camera: camera, size: frameSize, configuration: configuration
+        )
+        let direct = try renderRGBA(
+            context: context, cloud: try poolCloud(context: context, packed: packed, direct: true),
+            camera: camera, size: frameSize, configuration: configuration
+        )
+        var covered = 0
+        var differing = 0
+        for pixel in 0 ..< frameSize * frameSize {
+            if viaLODSet[pixel * 4 + 3] != 0 { covered += 1 }
+            if viaLODSet[pixel * 4 ..< pixel * 4 + 4] != direct[pixel * 4 ..< pixel * 4 + 4] { differing += 1 }
+        }
+        #expect(covered > 50, "view from \(position) should draw something, covered \(covered) pixels")
+        #expect(differing == 0, "view from \(position): \(differing) pixels differ between the two paths")
+    }
 }

@@ -408,6 +408,12 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     #endif
 
     private lazy var lodSelectProcessor = withDiagnostics(LODSelectProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
+    // Direct path (clouds drawn straight from their source buffers).
+    private lazy var directCullProcessor = withDiagnostics(DirectCullProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
+    private lazy var directDepthProcessor = withDiagnostics(DirectDepthProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
+    private lazy var directColorProcessor = withDiagnostics(DirectColorProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
+    /// Direct clouds already reported as unsupported in nearest mode.
+    private var directCloudsWarnedForNearest: Set<ObjectIdentifier> = []
     private lazy var lodFinalizeProcessor = withDiagnostics(LODDispatchFinalizeProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
     private lazy var clearProcessor = withDiagnostics(ClearProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
     private lazy var depthProcessor = withDiagnostics(DepthPassProcessor(device: context.device, pipelinesURL: PointRasteriserResources.pipelinesURL, live: Self.liveShaders))
@@ -695,6 +701,18 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         lodSelectProcessor.enableCLOD = configuration.enableCLOD
         lodSelectProcessor.lodDither = configuration.enableLODDither
 
+        // Built on first use, so a scene without direct clouds never compiles
+        // the direct kernels.
+        let hasDirectClouds = pointClouds.contains(where: \.rasterisesDirectly)
+        if hasDirectClouds {
+            directCullProcessor.screenSize = screenSize
+            directCullProcessor.viewMatrix = viewMatrix
+            directCullProcessor.projectionMatrix = projectionMatrix
+            directCullProcessor.enableFrustumCulling = configuration.enableFrustumCulling
+            directCullProcessor.lodBias = configuration.lodBias
+            directCullProcessor.enableCLOD = configuration.enableCLOD
+        }
+
         let invProjection = projectionMatrix.inverse
         // projectionMatrix[3][3] == 1 for orthographic, 0 for perspective.
         let isOrthographic = projectionMatrix[3][3] == 1.0
@@ -767,7 +785,40 @@ public final class PointRasteriser: Object, @unchecked Sendable {
             resolveProcessor.edgeAntialias = configuration.pointEdgeAntialiasing
 
             applySimdAggregationDefine()
+
+            if hasDirectClouds {
+                copyProjectionUniforms(from: depthProcessor, to: directDepthProcessor)
+                directDepthProcessor.applyDisplacement = depthProcessor.applyDisplacement
+                directDepthProcessor.applyTint = depthProcessor.applyTint
+                directDepthProcessor.tintAlphaIsCoverage = depthProcessor.tintAlphaIsCoverage
+                directDepthProcessor.tintOcclusionThreshold = depthProcessor.tintOcclusionThreshold
+                directDepthProcessor.lodDither = configuration.enableLODDither
+
+                copyProjectionUniforms(from: colorProcessor, to: directColorProcessor)
+                directColorProcessor.depthTolerance = colorProcessor.depthTolerance
+                directColorProcessor.colorizeChunks = colorProcessor.colorizeChunks
+                directColorProcessor.colorizeOverdraw = colorProcessor.colorizeOverdraw
+                directColorProcessor.antialiasEdges = colorProcessor.antialiasEdges
+                directColorProcessor.applyDisplacement = colorProcessor.applyDisplacement
+                directColorProcessor.applyTint = colorProcessor.applyTint
+                directColorProcessor.tintAlphaIsCoverage = colorProcessor.tintAlphaIsCoverage
+                directColorProcessor.tintOcclusionThreshold = colorProcessor.tintOcclusionThreshold
+                directColorProcessor.motionBlur = colorProcessor.motionBlur
+                directColorProcessor.motionBlurSamples = colorProcessor.motionBlurSamples
+                directColorProcessor.motionBlurMaxSpread = colorProcessor.motionBlurMaxSpread
+                directColorProcessor.lodDither = configuration.enableLODDither
+            }
         }
+    }
+
+    private func copyProjectionUniforms(from source: PointProjectionProcessor, to target: PointProjectionProcessor) {
+        target.screenSize = source.screenSize
+        target.viewMatrix = source.viewMatrix
+        target.projectionMatrix = source.projectionMatrix
+        target.pointSizeMode = source.pointSizeMode
+        target.minimumPointSize = source.minimumPointSize
+        target.maximumPointSize = source.maximumPointSize
+        target.pointSizeScale = source.pointSizeScale
     }
 
     /// Last frame's `projection · view` per camera (stereo → one per eye), for
@@ -860,7 +911,15 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         let allClouds = visiblePointClouds.filter { $0.batchCount > 0 }
         // Nearest mode is single-cloud (winner index alone can't identify a
         // cloud); it operates on the first visible cloud.
-        let clouds = configuration.renderMode == .nearestPoint ? Array(allClouds.prefix(1)) : allClouds
+        let clouds: [PointRasteriserPointCloud]
+        if configuration.renderMode == .nearestPoint {
+            for cloud in allClouds where cloud.rasterisesDirectly && directCloudsWarnedForNearest.insert(ObjectIdentifier(cloud)).inserted {
+                reportDiagnostic(.warning, pass: cloud.label, "nearest-point mode does not draw clouds created with rasterisesDirectly; this cloud is skipped.")
+            }
+            clouds = Array(allClouds.lazy.filter { !$0.rasterisesDirectly }.prefix(1))
+        } else {
+            clouds = allClouds
+        }
 
         // Warn once per cloud if a completed sweep overflowed its LOD capacity
         // (reads last frame's drained stats — cheap, no GPU stall). The cloud
@@ -929,7 +988,13 @@ public final class PointRasteriser: Object, @unchecked Sendable {
     /// swap happens here (CPU-side, between the finalize and raster encoders) so
     /// the raster reads the freshly finalized back set, ordered by the encoder
     /// boundary. See ``PointRasteriserPointCloud`` for the sweep lifecycle.
-    private func encodeLODCompaction(_ commandBuffer: MTLCommandBuffer, clouds: [PointRasteriserPointCloud]) throws {
+    private func encodeLODCompaction(_ commandBuffer: MTLCommandBuffer, clouds allClouds: [PointRasteriserPointCloud]) throws {
+        // Direct clouds have no LOD set: they are culled per batch every frame
+        // (cheap) and never take part in the sweep or its skip.
+        let directClouds = allClouds.filter(\.rasterisesDirectly)
+        let clouds = directClouds.isEmpty ? allClouds : allClouds.filter { !$0.rasterisesDirectly }
+        // The direct passes read the source buffers when this command buffer runs.
+        for cloud in directClouds { cloud.willBeRead(by: commandBuffer) }
         let budget = configuration.lodPointsPerFrame
         let fullSweep = budget == 0
         if budget > 0 {
@@ -960,7 +1025,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         }
         lodSelectSkippedLastFrame = skipped
         lodSelectRanLastFrame = selectClouds.count
-        guard !selectClouds.isEmpty else { return }
+        guard !selectClouds.isEmpty || !directClouds.isEmpty else { return }
 
         // Plan each running cloud's chunk once; drive every encoder + the swap.
         let chunks = selectClouds.map { $0.planLODChunk(pointBudget: budget) }
@@ -969,6 +1034,10 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         if let blit = timingRecorder.makeBlitEncoder(commandBuffer, label: "\(label).LODReset") {
             for (cloud, chunk) in zip(selectClouds, chunks) where chunk.startsSweep {
                 guard let stats = cloud.backLodStatsBuffer else { continue }
+                blit.fill(buffer: stats, range: 0 ..< stats.length, value: 0)
+            }
+            for cloud in directClouds {
+                guard let stats = cloud.directStatsBuffer else { continue }
                 blit.fill(buffer: stats, range: 0 ..< stats.length, value: 0)
             }
             blit.endEncoding()
@@ -983,6 +1052,18 @@ public final class PointRasteriser: Object, @unchecked Sendable {
                 bindLODSelect(cloud, chunk: chunk)
                 try lodSelectProcessor.encode(into: encoder, isReady: lodSelectProcessor.isEncodeReady)
             }
+            if !directClouds.isEmpty {
+                directCullProcessor.update()
+                for cloud in directClouds {
+                    directCullProcessor.batchCount = cloud.batchCount
+                    directCullProcessor.batchesBuffer = cloud.batchesBuffer
+                    directCullProcessor.filesBuffer = cloud.filesBuffer
+                    directCullProcessor.filesBufferOffset = cloud.filesBufferOffset
+                    directCullProcessor.visibleBatchesBuffer = cloud.directVisibleBatchesBuffer
+                    directCullProcessor.statsBuffer = cloud.directStatsBuffer
+                    try directCullProcessor.encode(into: encoder, isReady: directCullProcessor.isEncodeReady)
+                }
+            }
         }
 
         // Finalize (clamp count + dispatch args) only for sweeps completing now.
@@ -993,6 +1074,15 @@ public final class PointRasteriser: Object, @unchecked Sendable {
                 lodFinalizeProcessor.lodStatsBuffer = cloud.backLodStatsBuffer
                 lodFinalizeProcessor.dispatchArgsBuffer = cloud.backLodDispatchArgsBuffer
                 lodFinalizeProcessor.lodCapacity = UInt32(cloud.lodCapacity)
+                lodFinalizeProcessor.itemsPerGroup = UInt32(pointRasteriserThreadsPerGroup)
+                try lodFinalizeProcessor.encode(into: encoder, isReady: lodFinalizeProcessor.isEncodeReady)
+            }
+            // Direct clouds: one threadgroup per visible batch.
+            for cloud in directClouds {
+                lodFinalizeProcessor.lodStatsBuffer = cloud.directStatsBuffer
+                lodFinalizeProcessor.dispatchArgsBuffer = cloud.directDispatchArgsBuffer
+                lodFinalizeProcessor.lodCapacity = UInt32(cloud.batchCount)
+                lodFinalizeProcessor.itemsPerGroup = 1
                 try lodFinalizeProcessor.encode(into: encoder, isReady: lodFinalizeProcessor.isEncodeReady)
             }
         }
@@ -1020,18 +1110,32 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         if let encoder = timingRecorder.makeComputeEncoder(commandBuffer, label: "\(label).Depth", dispatchType: .concurrent) {
             defer { encoder.endEncoding() }
             depthProcessor.update()
+            let anyDirect = clouds.contains(where: \.rasterisesDirectly)
+            if anyDirect { directDepthProcessor.update() }
             for cloud in clouds {
-                bindDepth(cloud, pixelBuffer: pixelBuffer)
-                try depthProcessor.encode(into: encoder, isReady: depthProcessor.isEncodeReady)
+                if cloud.rasterisesDirectly {
+                    bindDirectDepth(cloud, pixelBuffer: pixelBuffer)
+                    try directDepthProcessor.encode(into: encoder, isReady: directDepthProcessor.isEncodeReady)
+                } else {
+                    bindDepth(cloud, pixelBuffer: pixelBuffer)
+                    try depthProcessor.encode(into: encoder, isReady: depthProcessor.isEncodeReady)
+                }
             }
         }
 
         if let encoder = timingRecorder.makeComputeEncoder(commandBuffer, label: "\(label).Color", dispatchType: .concurrent) {
             defer { encoder.endEncoding() }
             colorProcessor.update()
+            let anyDirect = clouds.contains(where: \.rasterisesDirectly)
+            if anyDirect { directColorProcessor.update() }
             for cloud in clouds {
-                bindColor(cloud, pixelBuffer: pixelBuffer)
-                try colorProcessor.encode(into: encoder, isReady: colorProcessor.isEncodeReady)
+                if cloud.rasterisesDirectly {
+                    bindDirectColor(cloud, pixelBuffer: pixelBuffer)
+                    try directColorProcessor.encode(into: encoder, isReady: directColorProcessor.isEncodeReady)
+                } else {
+                    bindColor(cloud, pixelBuffer: pixelBuffer)
+                    try colorProcessor.encode(into: encoder, isReady: colorProcessor.isEncodeReady)
+                }
             }
         }
 
@@ -1145,7 +1249,8 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         // The nearest-index buffer is at the supersampled resolution, so map and
         // index in that space (NDC is resolution-independent).
         let (width, height) = scaledPixelSize
-        guard width > 0, height > 0, nearestIndexBuffer != nil, cloud.frontLodPositionsBuffer != nil else { return nil }
+        guard width > 0, height > 0, nearestIndexBuffer != nil, cloud.frontLodPositionsBuffer != nil,
+              !cloud.rasterisesDirectly else { return nil }
         let s = max(1.0, renderScale)
 
         // NDC (y-up) → buffer pixel (the winner pass flips Y).
@@ -1392,6 +1497,51 @@ public final class PointRasteriser: Object, @unchecked Sendable {
         colorProcessor.prevDisplacementBuffer = prev
         colorProcessor.indirectArgsBuffer = cloud.frontLodDispatchArgsBuffer
         colorProcessor.lodCapacity = capabilities.useIndirectDispatch ? 0 : cloud.lodCapacity
+    }
+
+    private func bindDirectDepth(_ cloud: PointRasteriserPointCloud, pixelBuffer: MTLBuffer) {
+        let p = directDepthProcessor
+        p.visibleBatchesBuffer = cloud.directVisibleBatchesBuffer
+        p.batchesBuffer = cloud.batchesBuffer
+        p.xyzLowBuffer = cloud.xyzLowBuffer
+        p.xyzMedBuffer = cloud.xyzMedBuffer
+        p.xyzHighBuffer = cloud.xyzHighBuffer
+        p.levelsBuffer = cloud.levelsBuffer
+        p.filesBuffer = cloud.filesBuffer
+        p.filesBufferOffset = cloud.filesBufferOffset
+        p.pixelBuffer = pixelBuffer
+        p.lodStatsBuffer = cloud.directStatsBuffer
+        p.displacementBuffer = cloud.displacementBuffer
+            ?? standIn(readable: isDisplacementActive, forPoints: cloud.totalPoints)
+        p.tintBuffer = cloud.tintBuffer
+            ?? standIn(readable: isTintActive, forPoints: cloud.totalPoints)
+        p.indirectArgsBuffer = cloud.directDispatchArgsBuffer
+        p.directBatchCount = capabilities.useIndirectDispatch ? 0 : cloud.batchCount
+    }
+
+    private func bindDirectColor(_ cloud: PointRasteriserPointCloud, pixelBuffer: MTLBuffer) {
+        let p = directColorProcessor
+        p.visibleBatchesBuffer = cloud.directVisibleBatchesBuffer
+        p.batchesBuffer = cloud.batchesBuffer
+        p.xyzLowBuffer = cloud.xyzLowBuffer
+        p.xyzMedBuffer = cloud.xyzMedBuffer
+        p.xyzHighBuffer = cloud.xyzHighBuffer
+        p.levelsBuffer = cloud.levelsBuffer
+        // The inherited colour binding carries the source colours here.
+        p.lodColorsBuffer = cloud.colorsBuffer
+        p.filesBuffer = cloud.filesBuffer
+        p.filesBufferOffset = cloud.filesBufferOffset
+        p.pixelBuffer = pixelBuffer
+        p.lodStatsBuffer = cloud.directStatsBuffer
+        p.displacementBuffer = cloud.displacementBuffer
+            ?? standIn(readable: isDisplacementActive, forPoints: cloud.totalPoints)
+        p.tintBuffer = cloud.tintBuffer
+            ?? standIn(readable: isTintActive, forPoints: cloud.totalPoints)
+        p.prevDisplacementBuffer = currentCameraKey.flatMap { cloud.prevDisplacementBuffers[$0] }
+            ?? cloud.displacementBuffer
+            ?? standIn(readable: isDisplacementActive, forPoints: cloud.totalPoints)
+        p.indirectArgsBuffer = cloud.directDispatchArgsBuffer
+        p.directBatchCount = capabilities.useIndirectDispatch ? 0 : cloud.batchCount
     }
 
     /// Stand-in for a per-point feature buffer the cloud doesn't provide.

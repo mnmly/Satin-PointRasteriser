@@ -8,6 +8,9 @@ kernel void loddispatchFinalizeUpdate(
     device atomic_uint *lodStats [[buffer(ComputeBufferCustom0)]],
     device CRDispatchArgs *args [[buffer(ComputeBufferCustom1)]],
     constant uint &lodCapacity [[buffer(ComputeBufferCustom2)]],
+    // Items one threadgroup of the following passes consumes: PR_THREADS_PER_GROUP
+    // LOD points, or 1 visible batch on the direct path.
+    constant uint &itemsPerGroup [[buffer(ComputeBufferCustom3)]],
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid != 0u) {
@@ -18,7 +21,7 @@ kernel void loddispatchFinalizeUpdate(
     // passes never read out of bounds. lodStats[2] is the count both passes read.
     const uint clamped = min(raw, lodCapacity);
     atomic_store_explicit(&lodStats[2], clamped, memory_order_relaxed);
-    args[0].threadgroupsX = (clamped + PR_THREADS_PER_GROUP - 1u) / PR_THREADS_PER_GROUP;
+    args[0].threadgroupsX = (clamped + itemsPerGroup - 1u) / itemsPerGroup;
     args[0].threadgroupsY = 1u;
     args[0].threadgroupsZ = 1u;
 }
