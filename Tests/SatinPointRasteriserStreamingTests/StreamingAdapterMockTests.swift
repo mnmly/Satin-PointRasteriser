@@ -273,7 +273,7 @@ private func makeCloud(_ device: MTLDevice, slotCapacity: Int, pointsPerBatch: I
 
 /// The per-tick upload budget is measured in **bytes** (the real hitch cost), not
 /// chunks. With a byte budget below one chunk's payload exactly one chunk lands
-/// per tick even though `maxChunkUploadsPerTick` would allow 32 — and progress
+/// per tick even though `maxChunkUploadsPerTick` would allow 128 — and progress
 /// still advances, because the first chunk of a tick is always admitted.
 @Test func adapterBoundsUploadsByBytesAndAlwaysAdmitsOneChunk() {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
@@ -284,7 +284,7 @@ private func makeCloud(_ device: MTLDevice, slotCapacity: Int, pointsPerBatch: I
     let vp = SIMD2<Float>(256, 256)
     // 200 points × 17 B = 3400 B per chunk; a 1-byte budget still admits one.
     adapter.maxUploadBytesPerTick = 1
-    #expect(adapter.maxChunkUploadsPerTick == 32, "chunk cap must not be the limiter here")
+    #expect(adapter.maxChunkUploadsPerTick == 128, "chunk cap must not be the limiter here")
 
     source.enqueue(StreamingUpdate(added: (0 ..< 4).map { mockChunk(depth: 3, x: $0, points: 200) }, removed: []))
     for tick in 1 ... 4 {
@@ -300,7 +300,7 @@ private func makeCloud(_ device: MTLDevice, slotCapacity: Int, pointsPerBatch: I
     let adapter2 = StreamingAdapter(source: source2, cloud: cloud2)
     source2.enqueue(StreamingUpdate(added: (0 ..< 4).map { mockChunk(depth: 3, x: $0, points: 200) }, removed: []))
     adapter2.update(camera: cam, viewport: vp)
-    #expect(adapter2.residentChunks == 4, "the default 4 MB budget should drain a 13 KB backlog in one tick")
+    #expect(adapter2.residentChunks == 4, "the default 16 MB budget should drain a 13 KB backlog in one tick")
 }
 
 /// `pinnedResidentChunks` is now maintained incrementally; changing
@@ -755,7 +755,7 @@ private let greenTint: UInt32 = 0xFF_00_FF_00
     #expect(slotColours(cloud, slot: table.values.first![0], points: 100).allSatisfy { $0 == redTint },
             "invalidate alone must not touch the GPU")
 
-    // The default 4 MB tick budget swallows a 4 × 1.7 KB re-upload in one pump.
+    // The default 16 MB tick budget swallows a 4 × 1.7 KB re-upload in one pump.
     adapter.update(camera: cam, viewport: vp)
 
     #expect(adapter.pendingReprocessCount == 0)

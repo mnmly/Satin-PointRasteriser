@@ -403,7 +403,7 @@ public final class StreamingAdapter {
     /// A secondary cap: ``maxUploadBytesPerTick`` is the limit that actually
     /// bounds the hitch. Both apply; whichever is reached first stops the drain.
     /// `Int.max` defers entirely to the byte budget.
-    public var maxChunkUploadsPerTick: Int = 32
+    public var maxChunkUploadsPerTick: Int = 128
 
     /// Max **payload bytes** memcpy'd into the slot pool per ``pump()`` — the
     /// bound that actually caps the render-thread upload hitch, since a chunk's
@@ -412,7 +412,12 @@ public final class StreamingAdapter {
     /// the tick stops once the budget is exceeded, but **at least one chunk is
     /// always admitted**, so an oversized chunk can never stall the backlog.
     /// `Int.max` defers entirely to ``maxChunkUploadsPerTick``.
-    public var maxUploadBytesPerTick: Int = 4 * 1024 * 1024
+    ///
+    /// The default is sized so that uploading keeps pace with decoding: on a
+    /// 1.7 B-point file a view filled in 4–7 s at 16 MiB against 13–23 s at
+    /// 4 MiB, for about 2 ms more in the heaviest tick. Lower it if those ticks
+    /// show up as dropped frames.
+    public var maxUploadBytesPerTick: Int = 16 * 1024 * 1024
 
     // MARK: - Telemetry (read on the pump thread)
 

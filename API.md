@@ -1124,12 +1124,12 @@ public func setTargetChunkScreenSize(_ pixels: Float)
 ### Upload budgets
 
 ```swift
-public var maxChunkUploadsPerTick: Int = 32
-public var maxUploadBytesPerTick: Int = 4 * 1024 * 1024
+public var maxChunkUploadsPerTick: Int = 128
+public var maxUploadBytesPerTick: Int = 16 * 1024 * 1024
 ```
 
 Each `pump()` drains the decoded-chunk backlog until **either** limit is reached, whichever
-comes first. `maxUploadBytesPerTick` (4 MB by default) is the one that actually bounds the
+comes first. `maxUploadBytesPerTick` (16 MB by default) is the one that actually bounds the
 render-thread hitch: a chunk's memcpy cost scales with its point count (~17 B/point), so a
 chunk *count* says nothing about copy cost. `maxChunkUploadsPerTick` is a secondary cap.
 Set either to `Int.max` to defer entirely to the other. **At least one chunk is always
