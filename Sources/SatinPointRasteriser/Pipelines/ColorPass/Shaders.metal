@@ -18,6 +18,7 @@
 // PR_SIMD_AGGREGATION reduces the center pixel within the simdgroup only on the
 // plain, feature-free path (order-independent integer add → identical buffer).
 #include "../Common.metal"
+#include "../PointSplat.metal"
 
 // ⚠️ No inline `//` comments INSIDE this struct — Satin's uniform parser drops
 // the field after a comment (set() silently no-ops). Document fields above it.
@@ -142,133 +143,24 @@ kernel void colorPassUpdate(
 
     // --- Plain path with per-point features ---
     if (gid >= count) { return; }
-    const uint pointIndex = lodSourceIndices[gid];
-    const float3 base = float3(lodPositions[gid]);
-    float3 point = base;
-    const RasterFile file = files[0];
-
-    if (uniforms.applyDisplacement != 0) {
-        point += displacements[pointIndex];
-        if (any(isnan(point))) { return; }
-    }
-
-    int2 pixelCoord; uint depthUint; float ndcZ;
-    if (!projectLODPoint(point, file, uniforms.screenSize, pixelCoord, depthUint, ndcZ)) { return; }
-
-    uint color = lodColors[gid];
-    if (uniforms.colorizeChunks != 0) { color = (lodSourceIndices[gid] >> 13) * 1234567u; }
-    else if (uniforms.colorizeOverdraw != 0) { color = 0x00010101u; }
-    uint r = color & 0xffu;
-    uint g = (color >> 8) & 0xffu;
-    uint b = (color >> 16) & 0xffu;
-
-    const bool oit = coverageMode || motionBlurOn;
-    float coverage = 1.0;
-    if (uniforms.applyTint != 0) {
-        const float4 tint = tints[pointIndex];
-        if (tint.a < 0.0) { return; } // discard sentinel
-        if (coverageMode) {
-            coverage = saturate(1.0 - tint.a);
-        } else {
-            const float w = saturate(tint.a);
-            const float3 orig = float3(float(r), float(g), float(b)) * (1.0 / 255.0);
-            const float3 mixed = mix(orig, saturate(tint.rgb), w);
-            r = uint(saturate(mixed.x) * 255.0 + 0.5);
-            g = uint(saturate(mixed.y) * 255.0 + 0.5);
-            b = uint(saturate(mixed.z) * 255.0 + 0.5);
-        }
-    }
-    const float a = coverage;
-    if (oit && a <= 0.0) { return; }
-
-    const int radius = pointFootprintRadius(point, file, uniforms.viewMatrix, uniforms.projectionMatrix, uniforms.screenSize, uniforms.pointSizeMode, uniforms.minimumPointSize, uniforms.maximumPointSize, uniforms.pointSizeScale);
-
-    // Motion blur: sweep the splat back toward its previous screen position
-    // (camera velocity via prevTransform, plus displacement velocity).
-    int mbSamples = 1;
-    float2 mbStep = float2(0.0);
-    if (motionBlurOn) {
-        float3 prevPoint = base;
-        if (uniforms.applyDisplacement != 0) { prevPoint += prevDisplacements[pointIndex]; }
-        const float4 prevClip = file.prevTransform * float4(prevPoint, 1.0);
-        if (prevClip.w > 0.0) {
-            const float3 prevNdc = prevClip.xyz / prevClip.w;
-            int2 prevPixel = int2((prevNdc.xy * 0.5 + 0.5) * float2(uniforms.screenSize));
-            prevPixel.y = uniforms.screenSize.y - 1 - prevPixel.y;
-            float2 vel = float2(pixelCoord - prevPixel) * uniforms.motionBlur;
-            float len = length(vel);
-            if (len > uniforms.motionBlurMaxSpread) { vel *= uniforms.motionBlurMaxSpread / len; len = uniforms.motionBlurMaxSpread; }
-            if (len > 0.75) {
-                mbSamples = clamp(int(ceil(len)), 1, uniforms.motionBlurSamples);
-                mbStep = vel / float(max(mbSamples - 1, 1));
-            }
-        }
-    }
-
-    const bool aa = uniforms.antialiasEdges != 0;
-    const float aN = a / float(mbSamples);
-    const float kS = 4096.0;
-    // Constant fixed-point contribution for the OIT path (per-pixel weight = aN).
-    const uint caR0 = uint(float(r) * (1.0 / 255.0) * aN * kS + 0.5);
-    const uint caG0 = uint(float(g) * (1.0 / 255.0) * aN * kS + 0.5);
-    const uint caB0 = uint(float(b) * (1.0 / 255.0) * aN * kS + 0.5);
-    const uint caA0 = uint(aN * kS + 0.5);
-    // Normalized color for the edge-AA path (per-pixel coverage weight).
-    const float3 cN = float3(float(r), float(g), float(b)) * (1.0 / 255.0);
-
-    for (int s = 0; s < mbSamples; s++) {
-        const int2 center = pixelCoord - int2(round(mbStep * float(s)));
-        for (int oy = -radius; oy <= radius; oy++) {
-            const int ty = center.y + oy;
-            if (ty < 0 || ty >= uniforms.screenSize.y) { continue; }
-            const int halfW = pointFootprintHalfWidth(oy, radius);
-            const int x0 = max(center.x - halfW, 0);
-            const int x1 = min(center.x + halfW, uniforms.screenSize.x - 1);
-            const uint rowBase = uint(ty * uniforms.screenSize.x);
-            for (int tx = x0; tx <= x1; tx++) {
-                const uint pixelIndex = rowBase + uint(tx);
-
-                // Opaque accumulation (incl. edge-AA) is depth-tested against the
-                // settled nearest-surface depth: no depth = nothing to draw.
-                //
-                // Coverage-mode OIT is depth-tested too, but leniently: only points
-                // that were opaque enough to occlude wrote depth (see the depth
-                // pass), so `cd == 0` means "covered only by translucent points"
-                // and must still accumulate. Without this test the accumulation is
-                // an x-ray — every surface along the ray averages together even at
-                // tint alpha 0. Pure motion-blur OIT (coverageMode off) keeps its
-                // untested accumulation; when both are on, coverage mode wins.
-                if (!oit) {
-                    const uint cd = pixels[pixelIndex].depth;
-                    if (cd == 0u) { continue; }
-                    if (ndcZ < uintToDepthReverseZ(cd) * (1.0 - uniforms.depthTolerance)) { continue; }
-                } else if (coverageMode) {
-                    const uint cd = pixels[pixelIndex].depth;
-                    if (cd != 0u && ndcZ < uintToDepthReverseZ(cd) * (1.0 - uniforms.depthTolerance)) { continue; }
-                }
-
-                if (aa) {
-                    // Edge AA still needs the per-cell fractional distance; the
-                    // row bounds only remove the cells whose coverage is 0.
-                    const float cov = pointFootprintCoverage(int2(tx - center.x, oy), radius);
-                    if (cov <= 0.0) { continue; }
-                    const float w = cov * aN;
-                    atomic_fetch_add_explicit((device atomic_uint *)&pixels[pixelIndex].red, uint(cN.x * w * kS + 0.5), memory_order_relaxed);
-                    atomic_fetch_add_explicit((device atomic_uint *)&pixels[pixelIndex].green, uint(cN.y * w * kS + 0.5), memory_order_relaxed);
-                    atomic_fetch_add_explicit((device atomic_uint *)&pixels[pixelIndex].blue, uint(cN.z * w * kS + 0.5), memory_order_relaxed);
-                    atomic_fetch_add_explicit((device atomic_uint *)&pixels[pixelIndex].count, uint(w * kS + 0.5), memory_order_relaxed);
-                } else if (oit) {
-                    atomic_fetch_add_explicit((device atomic_uint *)&pixels[pixelIndex].red, caR0, memory_order_relaxed);
-                    atomic_fetch_add_explicit((device atomic_uint *)&pixels[pixelIndex].green, caG0, memory_order_relaxed);
-                    atomic_fetch_add_explicit((device atomic_uint *)&pixels[pixelIndex].blue, caB0, memory_order_relaxed);
-                    atomic_fetch_add_explicit((device atomic_uint *)&pixels[pixelIndex].count, caA0, memory_order_relaxed);
-                } else {
-                    atomic_fetch_add_explicit((device atomic_uint *)&pixels[pixelIndex].red, r, memory_order_relaxed);
-                    atomic_fetch_add_explicit((device atomic_uint *)&pixels[pixelIndex].green, g, memory_order_relaxed);
-                    atomic_fetch_add_explicit((device atomic_uint *)&pixels[pixelIndex].blue, b, memory_order_relaxed);
-                    atomic_fetch_add_explicit((device atomic_uint *)&pixels[pixelIndex].count, 1u, memory_order_relaxed);
-                }
-            }
-        }
-    }
+    SplatParams params;
+    params.screenSize = uniforms.screenSize;
+    params.viewMatrix = uniforms.viewMatrix;
+    params.projectionMatrix = uniforms.projectionMatrix;
+    params.pointSizeMode = uniforms.pointSizeMode;
+    params.minimumPointSize = uniforms.minimumPointSize;
+    params.maximumPointSize = uniforms.maximumPointSize;
+    params.pointSizeScale = uniforms.pointSizeScale;
+    params.applyDisplacement = uniforms.applyDisplacement;
+    params.applyTint = uniforms.applyTint;
+    params.tintAlphaIsCoverage = uniforms.tintAlphaIsCoverage;
+    params.tintOcclusionThreshold = uniforms.tintOcclusionThreshold;
+    params.depthTolerance = uniforms.depthTolerance;
+    params.colorizeChunks = uniforms.colorizeChunks;
+    params.colorizeOverdraw = uniforms.colorizeOverdraw;
+    params.motionBlur = uniforms.motionBlur;
+    params.motionBlurSamples = uniforms.motionBlurSamples;
+    params.motionBlurMaxSpread = uniforms.motionBlurMaxSpread;
+    params.antialiasEdges = uniforms.antialiasEdges;
+    splatColor(params, float3(lodPositions[gid]), lodSourceIndices[gid], lodColors[gid], files[0], pixels, displacements, tints, prevDisplacements);
 }
