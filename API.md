@@ -960,7 +960,7 @@ import SatinPointRasteriserStreaming
 import SwiftPDAL
 
 let opts = StreamingOptions(
-    maxInFlightLoads: cores * 2,
+    maxInFlightLoads: cores * 16,
     decodeConcurrency: cores,
     driverTickInterval: .milliseconds(16),
     residencyPolicy: .frustumFirstThenHalo,   // or .distanceOnly
@@ -980,6 +980,19 @@ let adapter = StreamingAdapter(source: source, cloud: cloud)
 adapter.coarsePinnedDepth = 2   // mirror alwaysResidentDepth (telemetry only)
 ```
 
+**Direct rasterisation.** `makeCloud` creates a *direct* cloud by default
+(`rasterisesDirectly: true`): the rasteriser culls its batches each frame and the depth and
+colour passes decode points straight from the pool, with no compacted LOD set. A streamed
+cloud draws nearly everything that is resident, so the LOD set would only add a second set
+of buffers the size of the pool and a full re-select on every frame the camera moves. On a
+1.69 B-point file at a 4 GB budget that was 10 GB of buffers and 41 ms per frame while
+moving, against 15 ms direct. Every render mode, picking, displacement and tint work on a
+direct cloud; `lodPointsPerFrame` does not apply to it, `lodCapacity` is 1, and `lodCount`
+reports the points iterated (before the per-point dither test). Pass
+`rasterisesDirectly: false` for the LOD-set route. The flag is also on
+`PointRasteriserPointCloud.init(context:slotCapacity:pointsPerBatch:files:lodCapacity:rasterisesDirectly:label:)`,
+where it defaults to `false`.
+
 **Sizing the pool.** `makeCloud` does this for you; the arithmetic is also available on its
 own, and both are documented so you can reason about the number:
 
@@ -996,6 +1009,7 @@ public static func makeCloud(
     budgetBytes: Int,
     sharingWith concurrentClouds: Int = 1,
     lodCapacity: Int? = nil,
+    rasterisesDirectly: Bool = true,
     label: String = "PointRasteriserPointCloud.Streaming"
 ) -> PointRasteriserPointCloud
 

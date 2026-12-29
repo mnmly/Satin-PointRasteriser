@@ -1184,21 +1184,23 @@ public extension StreamingAdapter {
     /// let adapter = StreamingAdapter(source: source, cloud: cloud)
     /// ```
     ///
-    /// - Parameter lodCapacity: forwarded to the cloud; `nil` (the default) sizes
-    ///   each LOD set to the pool's full point capacity so LOD overflow is
-    ///   impossible when every slot is resident.
-    /// - Parameter rasterisesDirectly: forwarded to the cloud. A direct cloud is
-    ///   drawn from the pool itself, with no LOD set — far less memory and no
-    ///   re-select as the camera moves, which suits a streamed cloud; see
-    ///   `PointRasteriserPointCloud.rasterisesDirectly` for what it does not
-    ///   support yet.
+    /// - Parameter rasterisesDirectly: draw the cloud from the pool itself, with
+    ///   no LOD set (the default). A streamed cloud draws nearly everything that
+    ///   is resident, so the LOD set would only cost: a second set of buffers the
+    ///   size of the pool, and a full re-select on every frame the camera moves.
+    ///   Pass `false` for the LOD-set route, e.g. to amortise the select with
+    ///   `PointRasteriserConfiguration.lodPointsPerFrame`. See
+    ///   `PointRasteriserPointCloud.rasterisesDirectly`.
+    /// - Parameter lodCapacity: for the LOD-set route only: forwarded to the
+    ///   cloud; `nil` (the default) sizes each LOD set to the pool's full point
+    ///   capacity so LOD overflow is impossible when every slot is resident.
     static func makeCloud(
         context: Context,
         source info: StreamingSourceInfo,
         budgetBytes: Int,
         sharingWith concurrentClouds: Int = 1,
         lodCapacity: Int? = nil,
-        rasterisesDirectly: Bool = false,
+        rasterisesDirectly: Bool = true,
         label: String = "PointRasteriserPointCloud.Streaming"
     ) -> PointRasteriserPointCloud {
         PointRasteriserPointCloud(

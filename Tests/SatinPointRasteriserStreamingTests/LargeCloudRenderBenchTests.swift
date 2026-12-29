@@ -22,10 +22,10 @@ import Testing
 //   PR_BENCH_UPLOAD_MB      StreamingAdapter.maxUploadBytesPerTick in MiB
 //   PR_BENCH_UPLOAD_CHUNKS  StreamingAdapter.maxChunkUploadsPerTick
 //   PR_BENCH_LOD_PER_FRAME  PointRasteriserConfiguration.lodPointsPerFrame
-//                           (default 0 = full sweep)
+//                           (default 0 = full sweep; LOD-set route only)
 //   PR_BENCH_POINT_PX       screen-space point diameter in pixels (default 5)
 //   PR_BENCH_PASSES         set to print per-pass GPU time for each pose
-//   PR_BENCH_DIRECT         set to draw the cloud directly (no LOD set)
+//   PR_BENCH_LOD_SET        set to draw through an LOD set instead of directly
 //
 // For each scripted camera pose the bench streams until the source reports the
 // view settled and residency has stopped moving (or the timeout hits), then
@@ -106,7 +106,7 @@ private func milliseconds(_ duration: Duration) -> Double {
 
     let cloud = StreamingAdapter.makeCloud(
         context: context, source: source.info, budgetBytes: budgetBytes,
-        rasterisesDirectly: env["PR_BENCH_DIRECT"] != nil, label: "Bench"
+        rasterisesDirectly: env["PR_BENCH_LOD_SET"] == nil, label: "Bench"
     )
     let adapter = StreamingAdapter(source: source, cloud: cloud)
     adapter.coarsePinnedDepth = 2
