@@ -115,6 +115,26 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     private var batchMirror: [RasterBatch]
     /// LIFO of free slot indices (slot-pool mode). Newest-freed wins (warm cache).
     private var freeSlots: [Int]
+
+    /// A command buffer that reads this cloud's source buffers when it runs.
+    private struct Reader {
+        let frame: UInt64
+        weak var commandBuffer: MTLCommandBuffer?
+    }
+
+    /// Command buffers that were encoded against the source buffers and may not
+    /// have run yet, oldest first. See ``willBeRead(by:)``.
+    private var readersInFlight: [Reader] = []
+    private var lastReaderFrame: UInt64 = 0
+    /// Slots freed while a reader was in flight, oldest first, each with the
+    /// newest reader encoded when it was freed. Refilling one before those
+    /// readers have run would have them decode the new points against the old
+    /// batch's bounds. See ``reclaimHeldSlots()``.
+    private var heldSlots: [(slot: Int, frame: UInt64)] = []
+    /// Readers tracked at most. A command buffer its owner keeps but never
+    /// commits never completes; past this many newer readers it stops holding
+    /// slots back.
+    private static let maxReadersInFlight = 12
     /// Inclusive slot range dirtied since the last flush (`lo > hi` = clean).
     private var dirtySlotLo = Int.max
     private var dirtySlotHi = -1
@@ -124,7 +144,19 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     /// Sum of `numPoints` across resident batches.
     public private(set) var residentPointCount: Int
     /// Free slots available for ``addBatches``.
-    public var freeSlotCount: Int { freeSlots.count }
+    public var freeSlotCount: Int {
+        reclaimHeldSlots()
+        return freeSlots.count
+    }
+
+    /// Slots that have been freed but cannot be refilled yet, because a command
+    /// buffer already encoded may still read them. They join ``freeSlotCount``
+    /// once those command buffers have run — normally within a frame or two —
+    /// so a pool that looks full while this is non-zero is not undersized.
+    public var reclaimingSlotCount: Int {
+        reclaimHeldSlots()
+        return heldSlots.count
+    }
 
     /// Monotonically increments whenever the GPU-visible batch content changes
     /// (a mutation flush). A consumer that caches per-content work — e.g.
@@ -548,10 +580,12 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     public func reserveContiguousSlots(_ n: Int) -> Int? {
         precondition(isSlotPool, "reserveContiguousSlots requires a slot-pool cloud")
         guard n > 0, n <= batchCount else { return nil }
+        reclaimHeldSlots()
+        let held = Set(heldSlots.lazy.map(\.slot))
         var s = 0
         while s + n <= batchCount {
             var k = 0
-            while k < n, batchMirror[s + k].state == 0 { k += 1 }
+            while k < n, batchMirror[s + k].state == 0, !held.contains(s + k) { k += 1 }
             if k == n {
                 let reserved = Set(s ..< (s + n))
                 freeSlots.removeAll { reserved.contains($0) }
@@ -596,6 +630,7 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     ) throws(SlotPoolError) -> [Int] {
         precondition(isSlotPool, "addBatches requires a slot-pool cloud")
         guard !batches.isEmpty else { return [] }
+        reclaimHeldSlots()
         try validate(
             batches,
             xyzLow: positionsXYZLow, xyzMed: positionsXYZMed, xyzHigh: positionsXYZHigh,
@@ -694,7 +729,9 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
     }
 
     /// Free the given slots. Their ``RasterBatch/state`` flips to `0` so LODSelect
-    /// skips them; the slots return to the free list for reuse.
+    /// skips them. A slot returns to the free list at once if no command buffer
+    /// that could read it is in flight, otherwise as soon as those have run
+    /// (see ``reclaimingSlotCount``).
     public func removeBatches(slots: [Int], commit: Bool = true) {
         precondition(isSlotPool, "removeBatches requires a slot-pool cloud")
         guard !slots.isEmpty else { return }
@@ -706,9 +743,48 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
             batchMirror[slot].state = 0
             batchMirror[slot].numPoints = 0
             markSlotDirty(slot)
-            freeSlots.append(slot)
+            heldSlots.append((slot, lastReaderFrame))
         }
+        reclaimHeldSlots()
         if commit { flushBatchMirror() }
+    }
+
+    /// Record that `commandBuffer` reads this cloud's source buffers when it
+    /// runs. The rasteriser's LOD select and the sketch compute passes call this
+    /// for every command buffer they encode the cloud into; until it has run,
+    /// slots freed in the meantime are not handed out again.
+    ///
+    /// Source buffers are shared memory the CPU writes in place, and the GPU
+    /// reads them when the command buffer executes, not when it is encoded. A
+    /// streaming tick that frees a slot and refills it before the previous
+    /// frame has run would otherwise have that frame draw the new chunk's points
+    /// inside the old chunk's bounds.
+    func willBeRead(by commandBuffer: MTLCommandBuffer) {
+        guard isSlotPool, readersInFlight.last?.commandBuffer !== commandBuffer else { return }
+        lastReaderFrame += 1
+        readersInFlight.append(Reader(frame: lastReaderFrame, commandBuffer: commandBuffer))
+        if readersInFlight.count > Self.maxReadersInFlight {
+            readersInFlight.removeFirst(readersInFlight.count - Self.maxReadersInFlight)
+        }
+    }
+
+    /// Return held slots that no in-flight reader can still read to the free
+    /// list. A slot freed while reader `F` was the newest is safe once every
+    /// reader up to `F` has run. A reader that was released without being
+    /// committed will never run and counts as done.
+    private func reclaimHeldSlots() {
+        guard !heldSlots.isEmpty else { return }
+        readersInFlight.removeAll { reader in
+            guard let commandBuffer = reader.commandBuffer else { return true }
+            return commandBuffer.status == .completed || commandBuffer.status == .error
+        }
+        let oldestInFlight = readersInFlight.first?.frame ?? .max
+        var released = 0
+        while released < heldSlots.count, heldSlots[released].frame < oldestInFlight {
+            freeSlots.append(heldSlots[released].slot)
+            released += 1
+        }
+        heldSlots.removeFirst(released)
     }
 
     /// Mark every slot empty (cheap; keeps the GPU buffers).
@@ -719,6 +795,7 @@ public final class PointRasteriserPointCloud: Object, @unchecked Sendable {
             batchMirror[slot].numPoints = 0
         }
         freeSlots = Array((0 ..< batchCount).reversed())
+        heldSlots.removeAll()
         residentBatchCount = 0
         residentPointCount = 0
         markAllSlotsDirty()

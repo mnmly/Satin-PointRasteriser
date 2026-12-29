@@ -1173,6 +1173,92 @@ private func poolCloud(from packed: PackedPointCloud, context: Context, extraSlo
     #expect(w.depth == p.depth, "slot-pool depth differs from wholesale")
 }
 
+// A streaming tick frees a chunk's slots and uploads other chunks while the
+// previous frame may not have run yet. Source buffers are shared memory read
+// when the command buffer executes, so if the new chunks took the freed slots
+// that frame would decode their points against the old batch table. Here a
+// frame is encoded, held back across exactly such a tick, and must still draw
+// what it was encoded to draw.
+@Test func slotsFreedUnderAnEncodedFrameAreNotRefilledUntilItHasRun() throws {
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
+    gpuTestLock.lock(); defer { gpuTestLock.unlock() }
+    let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 40) // several batches
+    let batchCount = packed.batchCount
+    #expect(batchCount > 1)
+    let configure: (RenderSession) -> Void = { s in
+        s.rasteriser.configuration.pointSizing = .screenSpace(pixels: 4)
+        s.rasteriser.configuration.enableLODDither = false
+    }
+    let add: (PointRasteriserPointCloud) throws -> [Int] = { cloud in
+        try cloud.addBatches(
+            positionsXYZLow: dataFrom(packed.xyzLow), positionsXYZMed: dataFrom(packed.xyzMed), positionsXYZHigh: dataFrom(packed.xyzHigh),
+            colors: dataFrom(packed.colors), levels: Data(packed.levels), batches: packed.batches, commit: false
+        )
+    }
+
+    let reference = RenderSession(device: device, width: 256, height: 256) { poolCloud(from: packed, context: $0, extraSlots: batchCount) }
+    configure(reference)
+    let s = RenderSession(device: device, width: 256, height: 256) { poolCloud(from: packed, context: $0, extraSlots: batchCount) }
+    configure(s)
+    let cam = { (s: RenderSession) in camera(s.context, width: 256, height: 256, position: [0.8, 0.6, 2.2]) }
+    guard let expected = try reference.frame(camera: cam(reference)) else { Issue.record("reference failed"); return }
+    #expect(expected.coveredPixelCount > 0)
+
+    // Encode the frame but do not hand it to the GPU yet.
+    let held = try #require(s.context.commandQueue.makeCommandBuffer())
+    s.rasteriser.update(renderContext: s.context, camera: cam(s), viewport: simd_float4(0, 0, 256, 256), index: 0)
+    try s.rasteriser.encode(held)
+
+    // The tick: evict everything, upload the same chunks again, commit later.
+    let original = Array(0 ..< batchCount)
+    s.cloud.removeBatches(slots: original, commit: false)
+    #expect(s.cloud.reclaimingSlotCount == batchCount)
+    #expect(s.cloud.freeSlotCount == batchCount, "only the never-used slots are free")
+    let refilled = try add(s.cloud)
+    #expect(Set(refilled).isDisjoint(with: original), "a freed slot was refilled while a frame could still read it")
+
+    guard let heldFrame = readbackResult(device: device, rasteriser: s.rasteriser, cloud: s.cloud, width: 256, height: 256, commandBuffer: held) else {
+        Issue.record("held frame failed"); return
+    }
+    #expect(heldFrame.rgba == expected.rgba, "the frame encoded before the tick drew something else")
+
+    // Once that frame has run, the slots are free again.
+    #expect(s.cloud.reclaimingSlotCount == 0)
+    #expect(s.cloud.freeSlotCount == batchCount)
+}
+
+@Test func freedSlotsAreReusableAtOnceWhenNoFrameIsInFlight() throws {
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
+    gpuTestLock.lock(); defer { gpuTestLock.unlock() }
+    let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 22)
+    let s = RenderSession(device: device, width: 64, height: 64) { poolCloud(from: packed, context: $0) }
+    let cam = camera(s.context, width: 64, height: 64, position: [0, 0, 2.4])
+    _ = try s.frame(camera: cam)   // committed and completed
+
+    s.cloud.removeBatches(slots: Array(0 ..< packed.batchCount))
+    #expect(s.cloud.reclaimingSlotCount == 0)
+    #expect(s.cloud.freeSlotCount == packed.batchCount)
+}
+
+// A command buffer that is encoded and then dropped (an encode that threw, a
+// frame the host abandoned) never runs, so it must not hold slots for ever.
+@Test func aDroppedCommandBufferDoesNotHoldSlots() throws {
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
+    gpuTestLock.lock(); defer { gpuTestLock.unlock() }
+    let packed = PointCloudFixtures.cubeGrid(pointsPerAxis: 22)
+    let s = RenderSession(device: device, width: 64, height: 64) { poolCloud(from: packed, context: $0) }
+    let cam = camera(s.context, width: 64, height: 64, position: [0, 0, 2.4])
+    autoreleasepool {
+        guard let dropped = s.context.commandQueue.makeCommandBuffer() else { return }
+        s.rasteriser.update(renderContext: s.context, camera: cam, viewport: simd_float4(0, 0, 64, 64), index: 0)
+        try? s.rasteriser.encode(dropped)
+        s.cloud.removeBatches(slots: Array(0 ..< packed.batchCount))
+        #expect(s.cloud.reclaimingSlotCount == packed.batchCount)
+    }
+    #expect(s.cloud.reclaimingSlotCount == 0)
+    #expect(s.cloud.freeSlotCount == packed.batchCount)
+}
+
 @Test func removeBatchesRemovesTheirPointsFromNextRender() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
     gpuTestLock.lock(); defer { gpuTestLock.unlock() }

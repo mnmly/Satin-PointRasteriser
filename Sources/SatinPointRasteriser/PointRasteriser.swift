@@ -979,6 +979,7 @@ public final class PointRasteriser: Object, @unchecked Sendable {
             defer { encoder.endEncoding() }
             lodSelectProcessor.update()
             for (cloud, chunk) in zip(selectClouds, chunks) where chunk.batchCount > 0 {
+                cloud.willBeRead(by: commandBuffer)
                 bindLODSelect(cloud, chunk: chunk)
                 try lodSelectProcessor.encode(into: encoder, isReady: lodSelectProcessor.isEncodeReady)
             }

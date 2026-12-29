@@ -140,6 +140,7 @@ final class SketchComputePass {
               let colors = target.colorsBuffer,
               target.totalPoints > 0
         else { return }
+        target.willBeRead(by: commandBuffer)
 
         if target[keyPath: kind.outputBuffer] == nil {
             target[keyPath: kind.outputBuffer] = kind.makeOutputBuffer(for: target)
