@@ -361,6 +361,8 @@ public extension StreamingRasterBatch {
 ///   pool) until either ``maxUploadBytesPerTick`` bytes have been copied or
 ///   ``maxChunkUploadsPerTick`` chunks have been taken, whichever comes first;
 ///   at least one chunk always goes through so progress can never stall. The
+///   source is polled only while that backlog is a few ticks deep, so a decode
+///   that outruns the upload budget queues in the source, not here. The
 ///   byte budget is what actually bounds the render-thread hitch — chunk *count*
 ///   says nothing about copy cost, since a chunk's payload scales with its point
 ///   count. Uploads are de-duplicated and slot-full requests are retried on
@@ -679,6 +681,16 @@ public final class StreamingAdapter {
     /// more detail). Re-scores on the next pass; resident chunks are untouched.
     public func setTargetChunkScreenSize(_ pixels: Float) { source.setTargetChunkScreenSize(pixels) }
 
+    /// Change the priority of the source's decode workers.
+    ///
+    /// SwiftPDAL starts them at `.utility`, which keeps them off the fastest
+    /// cores so they cannot compete with a render loop; a view then takes about
+    /// twice as long to stream in. ``pump()`` bounds its per-frame work whatever
+    /// the decode rate, so an interactive host can usually raise this to
+    /// `.userInitiated`. Check frame pacing on the smallest machine you target.
+    /// - Parameter priority: New priority for the decode workers.
+    public func setDecodePriority(_ priority: TaskPriority) { source.setDecodeWorkerPriority(priority) }
+
     /// Per-frame tick. Submits the latest camera view and applies the driver's
     /// delta, uploading decoded chunks into the slot pool.
     public func update(camera: Camera, viewport: SIMD2<Float>) {
@@ -833,6 +845,7 @@ public final class StreamingAdapter {
         // stale notice (or a stale pool-blocked verdict, which `residencyState`
         // reads) across every later frame. Re-established below if still true.
         notices.removeAll(keepingCapacity: true)
+        let wasBlockedOnFullPool = uploadBlockedOnFullPool
         uploadBlockedOnFullPool = false
 
         // Decode telemetry from the source's authoritative, thread-safe stats.
@@ -854,7 +867,12 @@ public final class StreamingAdapter {
             lastDecodeSampleTime = now
         }
 
-        let delta = source.pollLatest()
+        // Take more from the source only while the backlog is a few ticks deep.
+        // Decode can outrun the upload budget many times over; chunks left with
+        // the source cost nothing here, and it drops the ones the camera has
+        // left before they ever reach this thread. A full pool is the exception:
+        // only an eviction can unblock it, and evictions arrive in the delta.
+        let delta = backlogHasRoom || wasBlockedOnFullPool ? source.pollLatest() : nil
         guard delta != nil || pendingCursor < pendingAdds.count else { return }
 
         var dirty = false
@@ -977,6 +995,10 @@ public final class StreamingAdapter {
                     pendingCursor += 1
                     continue
                 }
+                // Enough slots were freed, but a frame already encoded may still
+                // read them. They come back within a frame or two; the pool is
+                // not full, so wait without reporting starvation.
+                if cloud.freeSlotCount + cloud.reclaimingSlotCount >= batches.count { break }
                 // Pool full, no slot free this tick. Leave the chunk at the
                 // cursor for a later tick (retried when an eviction frees a
                 // slot or the camera moves). Record starvation for telemetry.
@@ -1028,6 +1050,32 @@ public final class StreamingAdapter {
 
         residentChunks = slotsByChunk.count
         residentPoints = cloud.residentPointCount
+    }
+
+    /// Ticks' worth of upload budget the backlog may hold before ``pump()``
+    /// stops polling the source.
+    private static let backlogTicks = 4
+
+    /// Whether the upload backlog is short enough to take another delta.
+    ///
+    /// Only first uploads count. Chunks queued by ``invalidateResidentChunks()``
+    /// are already resident, and re-processing a whole cloud takes many ticks;
+    /// evictions must keep arriving meanwhile so a chunk the source has dropped
+    /// is not re-processed first.
+    private var backlogHasRoom: Bool {
+        let chunkLimit = maxChunkUploadsPerTick.multipliedReportingOverflow(by: Self.backlogTicks)
+        let byteLimit = maxUploadBytesPerTick.multipliedReportingOverflow(by: Self.backlogTicks)
+        if chunkLimit.overflow, byteLimit.overflow { return true }
+        var chunks = 0
+        var bytes = 0
+        for chunk in pendingAdds[pendingCursor...] where !invalidatedChunks.contains(chunk.id) {
+            chunks += 1
+            bytes += chunk.xyzLow.count + chunk.xyzMed.count + chunk.xyzHigh.count
+                + chunk.colors.count + chunk.levels.count
+            if !chunkLimit.overflow, chunks >= chunkLimit.partialValue { return false }
+            if !byteLimit.overflow, bytes >= byteLimit.partialValue { return false }
+        }
+        return true
     }
 
     /// Record a notice for this tick, collapsing an exact repeat (several

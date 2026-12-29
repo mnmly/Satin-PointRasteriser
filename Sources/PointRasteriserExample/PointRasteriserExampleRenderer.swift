@@ -571,13 +571,16 @@ extension PointRasteriserExampleRenderer {
             // scene always has low-density coverage ("briefly coarse", never
             // black). A negligible point fraction; the budget clears it easily.
             let opts = StreamingOptions(
-                maxInFlightLoads: cores * 2,
+                maxInFlightLoads: cores * 16,
                 decodeConcurrency: cores,
                 driverTickInterval: .milliseconds(16),
                 residencyPolicy: policy,
                 alwaysResidentDepth: 2
             )
             let source = try await SwiftPDAL.CopcStreamingPointCloudSource.open(url, options: opts)
+            // Decode on the fast cores: views fill in about twice as fast, and
+            // the adapter's per-tick upload budget keeps the render loop smooth.
+            source.setDecodeWorkerPriority(.userInitiated)
             source.setBudget(budgetBytes)
             await MainActor.run {
                 self.installStreamingSource(source, url: url, budgetBytes: budgetBytes, cloudCount: cloudCount)

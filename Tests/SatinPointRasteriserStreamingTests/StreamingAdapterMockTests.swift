@@ -32,6 +32,8 @@ private final class MockStreamingSource: StreamingPointCloudSource, @unchecked S
 
     func enqueue(_ u: StreamingUpdate) { lock.withLock { queued.append(u) } }
     func setStats(_ s: StreamingDecodeStats) { lock.withLock { stats = s } }
+    /// Updates the adapter has not polled yet.
+    var queuedUpdateCount: Int { lock.withLock { queued.count } }
 
     func submit(view: StreamingCameraView) { lock.withLock { lastViews = [view] } }
     func submit(views: [StreamingCameraView]) { lock.withLock { lastViews = views } }
@@ -135,6 +137,39 @@ private func makeCloud(_ device: MTLDevice, slotCapacity: Int, pointsPerBatch: I
     #expect(adapter.residentChunks == 2, "B + C now resident")
     #expect(adapter.pendingUploadCount == 0, "C uploaded after retry")
     #expect(adapter.totalChunksUploaded == 3, "all three eventually uploaded")
+}
+
+/// A decode that outruns the upload budget must queue in the source, not in
+/// the adapter: the adapter stops polling once it holds a few ticks of work,
+/// and resumes as that drains.
+@Test func adapterLeavesWhatItCannotUploadSoonWithTheSource() {
+    guard let device = MTLCreateSystemDefaultDevice() else { return }
+    streamingMockLock.lock(); defer { streamingMockLock.unlock() }
+    let (_, cloud, cam) = makeCloud(device, slotCapacity: 64, pointsPerBatch: 256)
+    let source = MockStreamingSource(info: mockInfo())
+    let adapter = StreamingAdapter(source: source, cloud: cloud)
+    let vp = SIMD2<Float>(256, 256)
+    adapter.maxChunkUploadsPerTick = 1   // backlog limit: 4 chunks
+
+    source.enqueue(StreamingUpdate(added: (0 ..< 6).map { mockChunk(depth: 3, x: $0, points: 200) }, removed: []))
+    source.enqueue(StreamingUpdate(added: (6 ..< 12).map { mockChunk(depth: 3, x: $0, points: 200) }, removed: []))
+
+    adapter.update(camera: cam, viewport: vp)   // takes the first delta, uploads 1
+    #expect(adapter.pendingUploadCount == 5)
+    adapter.update(camera: cam, viewport: vp)   // 5 pending ≥ 4: no poll
+    adapter.update(camera: cam, viewport: vp)   // 4 pending ≥ 4: no poll
+    #expect(source.queuedUpdateCount == 1, "the second delta stays with the source while the backlog is deep")
+    #expect(adapter.pendingUploadCount == 3)
+
+    adapter.update(camera: cam, viewport: vp)   // 3 pending < 4: polls again
+    #expect(source.queuedUpdateCount == 0)
+
+    var ticks = 0
+    while adapter.pendingUploadCount > 0, ticks < 32 {
+        adapter.update(camera: cam, viewport: vp)
+        ticks += 1
+    }
+    #expect(adapter.residentChunks == 12, "nothing is lost by waiting")
 }
 
 @Test func adapterSurfacesDecodeStatsAndRetarget() {
